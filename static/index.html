@@ -39,6 +39,24 @@
   .results { position: absolute; z-index: 5; left: 0; right: 0; top: 100%; margin-top: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; list-style: none; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.15); max-height: 320px; overflow: auto; }
   .results li { padding: 8px 10px; border-radius: 6px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
   .results li[aria-selected=true], .results li:hover { background: var(--hover); }
+  .results li.note { cursor: default; color: var(--muted); }
+  .results li.note:hover { background: none; }
+  .addbox { border: 2px solid var(--accent); }
+  .addbox h2 { font-size: 18px; display: flex; align-items: center; gap: 8px; }
+  .plus { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%;
+          background: var(--accent); color: var(--accent-ink); font-size: 18px; line-height: 1; }
+  .addrow { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 13px; font-weight: 600; }
+  .field input { padding: 10px 12px; font-size: 15px; }
+  .field.search { flex: 3 1 280px; }
+  .field.target { flex: 1 1 150px; }
+  .addbtn { padding: 10px 20px; font-size: 15px; flex: 0 0 auto; }
+  .addmsg { margin: 10px 0 0; min-height: 20px; font-size: 14px; }
+  .addmsg.ok { color: var(--green); font-weight: 600; }
+  .addmsg.bad { color: var(--red); }
+  tr.flash td { animation: flash 2s ease-out; }
+  @keyframes flash { from { background: var(--green-bg); } to { background: transparent; } }
   .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
   table { border-collapse: collapse; width: 100%; font-size: 14px; }
   th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
@@ -70,26 +88,28 @@
 <main>
   <div class="banner" id="error" role="alert"></div>
 
-  <section class="card linkbox" aria-labelledby="link-h">
-    <h2 id="link-h">Your private link</h2>
-    <p class="muted" style="margin:0 0 8px">This list is yours. Bookmark this link to come back from any device. Anyone you share it with can see and change this list.</p>
-    <div class="row">
-      <input type="text" id="mylink" readonly aria-label="Your private link" style="flex:1 1 320px">
-      <button id="copy">Copy link</button>
-      <button id="newlist" title="Start a separate list with its own link">New list</button>
+  <section class="card addbox" aria-labelledby="add-h">
+    <h2 id="add-h"><span class="plus" aria-hidden="true">+</span> Add a stock</h2>
+    <p class="muted" style="margin:0 0 12px">Type a company name, pick it from the list, add a target price if you like, then press <b>Add stock</b>.</p>
+    <div class="addrow">
+      <div class="field search">
+        <label for="q">Company name or symbol</label>
+        <input type="text" id="q" placeholder="e.g. Infosys, HDFC Bank, ITC" autocomplete="off"
+               role="combobox" aria-expanded="false" aria-controls="results" aria-autocomplete="list">
+        <ul class="results" id="results" role="listbox" hidden></ul>
+      </div>
+      <div class="field target">
+        <label for="newtarget">Target price (₹) <span class="muted">optional</span></label>
+        <input type="number" id="newtarget" min="0" step="0.05" placeholder="e.g. 1500">
+      </div>
+      <button class="primary addbtn" id="addbtn" disabled>+ Add stock</button>
     </div>
+    <p class="addmsg" id="addmsg" aria-live="polite"></p>
   </section>
 
   <div class="split">
     <section class="card" aria-labelledby="stocks-h">
-      <h2 id="stocks-h">My stocks</h2>
-      <div class="row" style="margin-bottom:12px">
-        <div class="search">
-          <input type="text" id="q" placeholder="Add a stock: type a name, e.g. Infosys" autocomplete="off"
-                 role="combobox" aria-expanded="false" aria-controls="results" aria-label="Search stocks">
-          <ul class="results" id="results" role="listbox" hidden></ul>
-        </div>
-      </div>
+      <h2 id="stocks-h">My stocks <span class="muted" id="stock-count"></span></h2>
       <div style="overflow-x:auto">
         <table>
           <thead><tr><th>#</th><th>Stock</th><th>Symbol</th><th class="num">Target price (₹)</th><th></th></tr></thead>
@@ -120,6 +140,16 @@
   <section class="card" aria-labelledby="prev-h">
     <h2 id="prev-h">Preview <span class="muted" id="prev-sub"></span></h2>
     <div class="scroll"><table id="preview"></table></div>
+  </section>
+
+  <section class="card linkbox" aria-labelledby="link-h">
+    <h2 id="link-h">Your private link</h2>
+    <p class="muted" style="margin:0 0 8px">This list is yours. Bookmark this link to come back from any device. Anyone you share it with can see and change this list.</p>
+    <div class="row">
+      <input type="text" id="mylink" readonly aria-label="Your private link" style="flex:1 1 320px">
+      <button id="copy">Copy link</button>
+      <button id="newlist" title="Start a separate list with its own link">New list</button>
+    </div>
   </section>
 </main>
 <footer>Prices from Yahoo Finance and may be delayed. For information only — not investment advice.</footer>
@@ -165,15 +195,16 @@ async function api(path, opts = {}) {
 function showError(e) { const b = $("error"); b.textContent = e ? e.message || String(e) : ""; b.style.display = e ? "block" : "none"; }
 
 // ---------- stock list
-async function loadStocks() {
+async function loadStocks(highlightId = null) {
   const list = await api(`${base()}/stocks`);
+  $("stock-count").textContent = `(${list.length})`;
   $("stocks").innerHTML = list.length ? list.map((s, i) => `
-    <tr>
+    <tr class="${s.id === highlightId ? "flash" : ""}">
       <td>${i + 1}</td><td>${esc(s.name)}</td><td><span class="tag">${esc(s.symbol)}</span></td>
       <td class="num"><input class="target-input" type="number" min="0" step="0.05" data-id="${s.id}"
            value="${s.targetPrice ?? ""}" placeholder="optional" aria-label="Target price for ${esc(s.name)}"></td>
       <td><button class="link" data-del="${s.id}" aria-label="Remove ${esc(s.name)}">Remove</button></td>
-    </tr>`).join("") : `<tr><td colspan="5" class="muted">No stocks yet. Search above to add one.</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="5" class="muted">No stocks yet. Use “Add a stock” above.</td></tr>`;
 }
 $("stocks").addEventListener("change", async (e) => {
   const id = e.target.dataset.id; if (!id) return;
@@ -187,36 +218,77 @@ $("stocks").addEventListener("click", async (e) => {
   try { showError(); await api(`${base()}/stocks/${id}`, { method: "DELETE" }); await loadStocks(); } catch (err) { showError(err); }
 });
 
-// ---------- search
-let timer, items = [], active = -1;
+// ---------- add a stock: search, pick, optional target, Add
+let timer, items = [], active = -1, selected = null, note = "", seq = 0;
+function addMsg(text, kind = "") { const m = $("addmsg"); m.textContent = text; m.className = `addmsg ${kind}`; }
 function renderResults() {
   const ul = $("results");
-  ul.hidden = !items.length; $("q").setAttribute("aria-expanded", String(!!items.length));
-  ul.innerHTML = items.map((r, i) => `<li role="option" data-i="${i}" aria-selected="${i === active}">
-    <span>${esc(r.name)}</span><span class="tag">${esc(r.symbol)}</span></li>`).join("");
+  const open = items.length > 0 || !!note;
+  ul.hidden = !open; $("q").setAttribute("aria-expanded", String(open));
+  ul.innerHTML = note ? `<li class="note">${esc(note)}</li>` : items.map((r, i) => `<li role="option" data-i="${i}" aria-selected="${i === active}">
+    <span>${esc(r.name)}</span><span class="tag">${esc(r.symbol)} · ${esc(r.exchange)}</span></li>`).join("");
+}
+function closeResults() { items = []; note = ""; renderResults(); }
+function choose(r) {
+  selected = r; closeResults();
+  $("q").value = `${r.name} (${r.symbol})`;
+  $("addbtn").disabled = false;
+  addMsg(`Selected ${r.name}. Add a target price if you like, then press Add stock.`);
+  $("newtarget").focus();
 }
 $("q").addEventListener("input", () => {
   clearTimeout(timer);
+  selected = null; $("addbtn").disabled = true; addMsg("");
   const q = $("q").value.trim();
-  if (!q) { items = []; renderResults(); return; }
+  if (q.length < 2) { closeResults(); return; }
+  note = "Searching…"; items = []; renderResults();
+  const mine = ++seq;
   timer = setTimeout(async () => {
-    try { items = await api(`/api/search?q=${encodeURIComponent(q)}`); active = items.length ? 0 : -1; renderResults(); }
-    catch (err) { showError(err); }
+    try {
+      const res = await api(`/api/search?q=${encodeURIComponent(q)}`);
+      if (mine !== seq) return; // a newer search is on its way
+      items = res; active = items.length ? 0 : -1;
+      note = items.length ? "" : "No NSE/BSE company found. Try another spelling or the stock symbol.";
+      renderResults();
+    } catch (err) { if (mine === seq) { note = "Search isn't working right now. Please try again."; renderResults(); } }
   }, 300);
 });
 $("q").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && selected && !items.length) { e.preventDefault(); submitAdd(); return; }
   if (!items.length) return;
   if (e.key === "ArrowDown") { active = (active + 1) % items.length; renderResults(); e.preventDefault(); }
   else if (e.key === "ArrowUp") { active = (active - 1 + items.length) % items.length; renderResults(); e.preventDefault(); }
-  else if (e.key === "Enter" && active >= 0) { addStock(items[active]); e.preventDefault(); }
-  else if (e.key === "Escape") { items = []; renderResults(); }
+  else if (e.key === "Enter" && active >= 0) { choose(items[active]); e.preventDefault(); }
+  else if (e.key === "Escape") { closeResults(); }
 });
-$("results").addEventListener("mousedown", (e) => { const li = e.target.closest("li"); if (li) addStock(items[+li.dataset.i]); });
-$("q").addEventListener("blur", () => setTimeout(() => { items = []; renderResults(); }, 150));
-async function addStock(r) {
-  items = []; renderResults(); $("q").value = "";
-  try { showError(); await api(`${base()}/stocks`, { method: "POST", body: JSON.stringify({ symbol: r.symbol, name: r.name }) }); await loadStocks(); }
-  catch (err) { showError(err); }
+$("results").addEventListener("mousedown", (e) => {
+  const li = e.target.closest("li[data-i]"); if (li) { e.preventDefault(); choose(items[+li.dataset.i]); }
+});
+$("q").addEventListener("blur", () => setTimeout(closeResults, 150));
+$("newtarget").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitAdd(); } });
+$("addbtn").addEventListener("click", submitAdd);
+
+async function submitAdd() {
+  if (!selected) { addMsg("First type a company name and pick it from the list.", "bad"); $("q").focus(); return; }
+  const t = $("newtarget").value.trim();
+  if (t && !(Number(t) > 0)) { addMsg("Target price must be a number above 0, or leave it empty.", "bad"); return; }
+  const r = selected, btn = $("addbtn");
+  btn.disabled = true; btn.textContent = "Adding…";
+  try {
+    showError();
+    const s = await api(`${base()}/stocks`, { method: "POST",
+      body: JSON.stringify({ symbol: r.symbol, name: r.name, targetPrice: t ? Number(t) : null }) });
+    selected = null; $("q").value = ""; $("newtarget").value = "";
+    await loadStocks(s.id);
+    addMsg(`✓ Added ${r.name}. Press “Refresh today's sheet” to include it in today's Excel.`, "ok");
+    $("q").focus();
+  } catch (err) {
+    addMsg(err.message, "bad");
+    btn.disabled = false;
+  } finally {
+    btn.textContent = "+ Add stock";
+    if (!selected) btn.disabled = true;
+  }
 }
 
 // ---------- sheets
