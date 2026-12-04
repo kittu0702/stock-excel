@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+*.db
+.env
+.claude/
+# the earlier, separate stock-tracker app that was copied into this folder
+stock-tracker/

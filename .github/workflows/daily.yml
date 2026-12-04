@@ -1,0 +1,24 @@
+# Creates today's sheet for every active list at 4:15 PM IST, Monday-Friday.
+# Needs two repository secrets: APP_URL (e.g. https://stock-excel.onrender.com) and CRON_SECRET (same as on Render).
+name: Daily sheets
+
+on:
+  schedule:
+    - cron: "45 10 * * 1-5" # 10:45 UTC = 16:15 IST (GitHub may start it a few minutes late)
+  workflow_dispatch: {}
+
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Wake the free server (can take ~1 minute)
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+        run: curl -fsS --retry 6 --retry-delay 20 --retry-all-errors --max-time 120 "$APP_URL/healthz"
+
+      - name: Create today's sheets
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: curl -fsS --retry 3 --retry-delay 15 --max-time 120 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$APP_URL/api/cron/daily"

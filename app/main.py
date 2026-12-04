@@ -1,0 +1,219 @@
+"""FastAPI app: personal stock lists, daily Excel sheets by date, and the web page.
+
+Anyone can open the site. Each visitor gets a personal list with a private link (/?list=<id>);
+whoever has that link can see and change that list.
+"""
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+import re
+import threading
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from datetime import date
+from pathlib import Path
+
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import data, db, sheets, timeutil
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+STATIC = Path(__file__).resolve().parent.parent / "static"
+LIST_ID = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="Stock Excel", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+class NewStock(BaseModel):
+    symbol: str = Field(min_length=1, max_length=40)
+    name: str | None = Field(default=None, max_length=200)
+    targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+
+
+class TargetUpdate(BaseModel):
+    targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+
+
+# ---------------------------------------------------------------- helpers
+
+class RateLimit:
+    """Small in-memory limit per client address (one server process)."""
+
+    def __init__(self, limit: int, per_seconds: int):
+        self.limit, self.per = limit, per_seconds
+        self.hits: dict[str, deque] = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def check(self, key: str) -> None:
+        now = time.monotonic()
+        with self.lock:
+            q = self.hits[key]
+            while q and q[0] < now - self.per:
+                q.popleft()
+            if len(q) >= self.limit:
+                raise HTTPException(429, "Too many requests, please try again in a few minutes")
+            q.append(now)
+
+
+new_list_limit = RateLimit(20, 3600)
+heavy_limit = RateLimit(60, 600)  # refresh / rebuild a past date (each downloads prices)
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+
+
+def need_list(list_id: str) -> str:
+    if not LIST_ID.match(list_id) or not db.touch_list(list_id):
+        raise HTTPException(404, "This list link is not valid. Open the site without a link to start a new list.")
+    return list_id
+
+
+def parse_day(value: str) -> date:
+    try:
+        d = date.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(400, "Date must be YYYY-MM-DD")
+    if d > timeutil.today_ist():
+        raise HTTPException(400, "That date is in the future")
+    if d < date(2000, 1, 1):
+        raise HTTPException(400, "Date is too far in the past")
+    return d
+
+
+# ---------------------------------------------------------------- lists & stocks
+
+@app.post("/api/lists", status_code=201)
+def create_list(request: Request):
+    new_list_limit.check(client_ip(request))
+    return {"id": db.create_list()}
+
+
+@app.get("/api/lists/{list_id}")
+def get_list(list_id: str):
+    need_list(list_id)
+    return {"id": list_id, "today": timeutil.today_ist().isoformat()}
+
+
+@app.get("/api/search")
+def search(q: str = ""):
+    try:
+        return data.search(q[:60])
+    except data.UpstreamError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/lists/{list_id}/stocks")
+def list_stocks(list_id: str):
+    return db.list_stocks(need_list(list_id))
+
+
+@app.post("/api/lists/{list_id}/stocks", status_code=201)
+def add_stock(list_id: str, body: NewStock):
+    need_list(list_id)
+    symbol = body.symbol.strip().upper()
+    if "." not in symbol:
+        symbol += ".NS"
+    if not re.fullmatch(r"[A-Z0-9&_-]{1,30}\.(NS|BO)", symbol):
+        raise HTTPException(422, "Only NSE (.NS) and BSE (.BO) stocks are supported")
+    current = db.list_stocks(list_id)
+    if len(current) >= db.MAX_STOCKS:
+        raise HTTPException(422, f"A list can hold up to {db.MAX_STOCKS} stocks")
+    if any(s["symbol"] == symbol for s in current):
+        raise HTTPException(409, f"{symbol} is already in your list")
+    name = (body.name or "").strip()
+    if not name:
+        try:
+            match = next((r for r in data.search(symbol.split(".")[0]) if r["symbol"] == symbol), None)
+        except data.UpstreamError:
+            match = None
+        name = match["name"] if match else symbol
+    return db.add_stock(list_id, symbol, name, body.targetPrice)
+
+
+@app.patch("/api/lists/{list_id}/stocks/{stock_id}")
+def update_stock(list_id: str, stock_id: int, body: TargetUpdate):
+    s = db.update_target(need_list(list_id), stock_id, body.targetPrice)
+    if s is None:
+        raise HTTPException(404, "Stock not found")
+    return s
+
+
+@app.delete("/api/lists/{list_id}/stocks/{stock_id}", status_code=204)
+def delete_stock(list_id: str, stock_id: int):
+    if not db.delete_stock(need_list(list_id), stock_id):
+        raise HTTPException(404, "Stock not found")
+
+
+# ---------------------------------------------------------------- sheets
+
+@app.get("/api/lists/{list_id}/sheets")
+def list_sheets(list_id: str):
+    return {"today": timeutil.today_ist().isoformat(), "sheets": sheets.list_saved(need_list(list_id))}
+
+
+@app.post("/api/lists/{list_id}/sheets/refresh")
+def refresh_today(list_id: str, request: Request):
+    need_list(list_id)
+    heavy_limit.check(client_ip(request))
+    return sheets.generate(list_id, timeutil.today_ist())
+
+
+@app.get("/api/lists/{list_id}/sheets/{day}")
+def get_sheet(list_id: str, day: str, request: Request):
+    need_list(list_id)
+    d = parse_day(day)
+    if db.get_snapshot(list_id, d.isoformat()) is None:
+        heavy_limit.check(client_ip(request))
+    return sheets.get(list_id, d)
+
+
+@app.get("/api/lists/{list_id}/sheets/{day}/download")
+def download_sheet(list_id: str, day: str, request: Request):
+    payload = get_sheet(list_id, day, request)
+    return Response(
+        sheets.workbook_bytes(payload),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="stocks_{payload["date"]}.xlsx"'},
+    )
+
+
+# ---------------------------------------------------------------- daily job (called by GitHub Actions)
+
+@app.post("/api/cron/daily", status_code=202)
+def cron_daily(background: BackgroundTasks, x_cron_secret: str = Header(default="")):
+    secret = os.environ.get("CRON_SECRET", "")
+    if not secret or not hmac.compare_digest(x_cron_secret, secret):
+        raise HTTPException(403, "Forbidden")
+    today = timeutil.today_ist()
+    if today.weekday() >= 5:
+        return {"date": today.isoformat(), "skipped": "weekend"}
+    background.add_task(sheets.generate_all, today)
+    return {"date": today.isoformat(), "started": True}
+
+
+@app.get("/healthz")
+def health():
+    return {"ok": True}
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+app.mount("/", StaticFiles(directory=STATIC), name="static")

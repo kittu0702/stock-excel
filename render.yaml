@@ -1,0 +1,19 @@
+# Render Blueprint: one free web service that serves the API and the web page.
+# Render reads this file when you choose New > Blueprint and pick this repository.
+services:
+  - type: web
+    name: stock-excel
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips "*"
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DATABASE_URL # paste the Neon connection string when Render asks
+        sync: false
+      - key: CRON_SECRET # Render makes a random value; copy it into the GitHub secret of the same name
+        generateValue: true

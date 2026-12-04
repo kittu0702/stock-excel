@@ -1,0 +1,214 @@
+"""Builds the daily sheet (layout of the original Book1.xlsx). Each list's sheet is saved per date in the
+database; the .xlsx file is built from the saved data when someone downloads it."""
+from __future__ import annotations
+
+import io
+import logging
+from datetime import date, datetime, timedelta
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from . import data, db, timeutil
+
+log = logging.getLogger(__name__)
+
+PREV_DAYS = 30
+LOOKBACK_DAYS = 400  # enough calendar days for the 52-week range
+
+
+# ---------------------------------------------------------------- rows
+
+def build_rows(stocks: list[dict], asof: date) -> list[dict]:
+    """One row per stock with prices as of `asof` (last trading day on or before it)."""
+    rows = []
+    for i, s in enumerate(stocks, start=1):
+        row = {
+            "sr": i, "name": s["name"], "symbol": s["symbol"], "target": s.get("targetPrice"),
+            "current": None, "priceDate": None, "low52": None, "high52": None,
+            "prev": [], "pctFromTarget": None, "error": None,
+        }
+        try:
+            hist = data.history(s["symbol"], asof - timedelta(days=LOOKBACK_DAYS), asof)
+        except data.UpstreamError as e:
+            log.warning("%s", e)
+            row["error"] = "Price source unavailable"
+            rows.append(row)
+            continue
+        hist = [c for c in hist if c["date"] <= asof.isoformat()]
+        if not hist:
+            row["error"] = "No price data"
+            rows.append(row)
+            continue
+        cur = hist[-1]
+        year_ago = (date.fromisoformat(cur["date"]) - timedelta(days=365)).isoformat()
+        window = [c for c in hist if c["date"] > year_ago]
+        row["current"] = cur["close"]
+        row["priceDate"] = cur["date"]
+        row["low52"] = min(c["low"] for c in window)
+        row["high52"] = max(c["high"] for c in window)
+        row["prev"] = [{"date": c["date"], "close": c["close"]} for c in reversed(hist[:-1])][:PREV_DAYS]
+        if row["target"]:
+            row["pctFromTarget"] = round((row["current"] - row["target"]) / row["target"] * 100, 2)
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------- workbook
+
+HEADERS = [
+    "Sr. No.", "Stock Name", "Current Price", "Target Price", "52-Week Low", "52-Week High",
+    "Previous 1st Day (Closing Price)", "Previous 2nd Day (Closing Price)", "Previous 3rd Day (Closing Price)",
+]
+HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
+HEAD_FONT = Font(bold=True, color="FFFFFF")
+SUB_FILL = PatternFill("solid", fgColor="DDEBF7")
+GREEN = PatternFill("solid", fgColor="C6EFCE")
+RED_FONT = Font(color="9C0006")
+GREEN_FONT = Font(color="006100", bold=True)
+THIN = Side(style="thin", color="BFBFBF")
+BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+NUM = "#,##0.00"
+
+
+def _prev_dates(rows: list[dict]) -> list[str]:
+    """Shared dates for the 30 'previous day' columns: the latest 30 trading days seen across all stocks.
+
+    Using one calendar keeps every column on the same date; a stock with no price that day shows a blank.
+    """
+    seen = {p["date"] for r in rows for p in r["prev"]}
+    return sorted(seen, reverse=True)[:PREV_DAYS]
+
+
+def workbook_bytes(payload: dict) -> bytes:
+    """The .xlsx file for a saved sheet."""
+    return write_workbook(payload["rows"], date.fromisoformat(payload["date"]), payload["rebuilt"],
+                          payload.get("generatedAt"))
+
+
+def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: str | None = None) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Stocks"
+    dates = _prev_dates(rows)
+
+    headers = list(HEADERS)
+    for n in range(1, PREV_DAYS + 1):
+        d = dates[n - 1] if n - 1 < len(dates) else None
+        label = datetime.fromisoformat(d).strftime("%d-%b-%Y") if d else "—"
+        headers.append(f"Day -{n}\n{label}")
+    headers += ["% From Target", "Symbol", "Price Date"]
+
+    ws.append(headers)
+    for col, _ in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=col)
+        c.fill, c.font, c.border = HEAD_FILL, HEAD_FONT, BORDER
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[1].height = 45
+
+    first_prev_col = len(HEADERS) + 1
+    for r in rows:
+        prev_by_date = {p["date"]: p["close"] for p in r["prev"]}
+        prev_cols = [prev_by_date.get(d) for d in dates] + [None] * (PREV_DAYS - len(dates))
+        values = [
+            r["sr"], r["name"], r["current"], r["target"], r["low52"], r["high52"], *prev_cols[:3],
+            *prev_cols,
+            (r["pctFromTarget"] / 100) if r["pctFromTarget"] is not None else None,
+            r["symbol"], r["priceDate"] or r["error"],
+        ]
+        ws.append(values)
+        rr = ws.max_row
+        for col in range(1, len(values) + 1):
+            c = ws.cell(row=rr, column=col)
+            c.border = BORDER
+            if 3 <= col < len(values) - 2:
+                c.number_format = NUM
+        pct = ws.cell(row=rr, column=len(values) - 2)
+        pct.number_format = "+0.00%;-0.00%;0.00%"
+        if r["pctFromTarget"] is not None:
+            if r["pctFromTarget"] >= 0:  # current price has reached the target
+                ws.cell(row=rr, column=3).fill = GREEN
+                pct.font = GREEN_FONT
+            else:
+                pct.font = RED_FONT
+        if r["error"]:
+            ws.cell(row=rr, column=len(values)).font = RED_FONT
+
+    widths = {1: 8, 2: 38, 3: 14, 4: 14, 5: 14, 6: 14, 7: 17, 8: 17, 9: 17}
+    for col in range(1, len(headers) + 1):
+        ws.column_dimensions[get_column_letter(col)].width = widths.get(col, 13)
+    ws.column_dimensions[get_column_letter(len(headers) - 1)].width = 16
+    ws.column_dimensions[get_column_letter(len(headers))].width = 14
+    for col in range(first_prev_col, first_prev_col + PREV_DAYS):
+        ws.cell(row=1, column=col).fill = PatternFill("solid", fgColor="2E75B6")
+    ws.freeze_panes = "C2"
+    ws.auto_filter.ref = ws.dimensions
+
+    info = wb.create_sheet("Info")
+    made = datetime.fromisoformat(generated_at) if generated_at else timeutil.now_ist()
+    price_dates = sorted({r["priceDate"] for r in rows if r["priceDate"]})
+    for k, v in [
+        ("Sheet date", asof.isoformat()),
+        ("Prices as of (last trading day)", price_dates[-1] if price_dates else "—"),
+        ("Generated at (IST)", made.astimezone(timeutil.IST).strftime("%Y-%m-%d %H:%M")),
+        ("How created", "Rebuilt later from historical prices" if rebuilt else "Daily update"),
+        ("Stocks", len(rows)),
+        ("Current Price", "Closing price on the sheet date (live price if created during market hours)"),
+        ("Day -1 … Day -30", "Closing prices of the 30 trading days before the price date "
+                              "(Previous 1st/2nd/3rd Day = Day -1/-2/-3). Blank = no price from the source that day"),
+        ("% From Target", "(Current − Target) ÷ Target. Green = target reached"),
+        ("Source", "Yahoo Finance (may be delayed). For information only — not investment advice."),
+    ]:
+        info.append([k, v])
+        info.cell(row=info.max_row, column=1).font = Font(bold=True)
+    info.column_dimensions["A"].width = 32
+    info.column_dimensions["B"].width = 80
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- storage
+
+def generate(list_id: str, asof: date, rebuilt: bool = False) -> dict:
+    """Build the sheet for one list and date, save it, and return it."""
+    rows = build_rows(db.list_stocks(list_id), asof)
+    payload = {
+        "date": asof.isoformat(),
+        "generatedAt": timeutil.now_ist().isoformat(timespec="seconds"),
+        "rebuilt": rebuilt,
+        "prevDates": _prev_dates(rows),
+        "rows": rows,
+    }
+    db.save_snapshot(list_id, asof.isoformat(), payload)
+    return payload
+
+
+def get(list_id: str, asof: date) -> dict:
+    """Saved sheet for a date; a past date that was never saved is rebuilt from price history."""
+    saved = db.get_snapshot(list_id, asof.isoformat())
+    if saved is not None:
+        return saved
+    return generate(list_id, asof, rebuilt=asof < timeutil.today_ist())
+
+
+def list_saved(list_id: str) -> list[dict]:
+    return db.list_snapshots(list_id)
+
+
+def generate_all(asof: date) -> dict:
+    """Daily job: today's sheet for every list opened in the last 30 days. Prices are cached, so a stock
+    shared by many lists is downloaded once."""
+    done, failed = 0, 0
+    for list_id in db.active_list_ids():
+        try:
+            generate(list_id, asof)
+            done += 1
+        except Exception:
+            log.exception("daily sheet failed for a list")
+            failed += 1
+    pruned = db.prune_inactive()
+    log.info("daily %s: %d lists saved, %d failed, %d old sheets pruned", asof, done, failed, pruned)
+    return {"date": asof.isoformat(), "lists": done, "failed": failed, "pruned": pruned}

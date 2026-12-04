@@ -1,0 +1,264 @@
+"""Tests with a fake price source and a temporary SQLite database (no network)."""
+import io
+from datetime import date, datetime, timedelta
+
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+
+from app import data, db, sheets, timeutil
+
+
+def make_history(start: date, end: date, base: float = 100.0) -> list[dict]:
+    """Weekday candles; close rises by 1 each trading day."""
+    out, d, px = [], start, base
+    while d <= end:
+        if d.weekday() < 5:
+            out.append({"date": d.isoformat(), "close": round(px, 2), "high": round(px + 2, 2), "low": round(px - 2, 2)})
+            px += 1
+        d += timedelta(days=1)
+    return out
+
+
+class FakeProvider(data.PriceProvider):
+    def __init__(self):
+        self.calls = 0
+        self.fail = False
+
+    def search(self, q):
+        if self.fail:
+            raise data.UpstreamError("down")
+        return [{"symbol": "INFY.NS", "name": "Infosys Limited", "exchange": "NSE"}]
+
+    def history(self, symbol, start, end):
+        self.calls += 1
+        if self.fail:
+            raise data.UpstreamError("down")
+        if symbol == "NODATA.NS":
+            return []
+        return [c for c in make_history(date(2025, 1, 1), date(2026, 12, 4)) if start.isoformat() <= c["date"] <= end.isoformat()]
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("STOCK_EXCEL_DATA", str(tmp_path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("CRON_SECRET", "test-secret")
+    monkeypatch.setattr(timeutil, "now_ist", lambda: datetime(2026, 12, 4, 17, 0, tzinfo=timeutil.IST))  # Friday
+    db.reset_engine()
+    db.init_db()
+    p = FakeProvider()
+    data.set_provider(p)
+    from app import main
+    main.new_list_limit.hits.clear()
+    main.heavy_limit.hits.clear()
+    yield p
+    data.cache.clear()
+    db.reset_engine()
+
+
+@pytest.fixture
+def client(env):
+    from app.main import app
+    with TestClient(app) as c:
+        yield c
+
+
+@pytest.fixture
+def lid(client):
+    return client.post("/api/lists").json()["id"]
+
+
+def xlsx(content: bytes):
+    return openpyxl.load_workbook(io.BytesIO(content))
+
+
+# ---------------------------------------------------------------- sheet building
+
+def test_build_rows_values(env):
+    r = sheets.build_rows([{"symbol": "X.NS", "name": "X", "targetPrice": 100.0}], date(2026, 12, 4))[0]
+    hist = make_history(date(2025, 1, 1), date(2026, 12, 4))
+    assert r["priceDate"] == "2026-12-04" and r["current"] == hist[-1]["close"]
+    assert [p["close"] for p in r["prev"][:3]] == [hist[-2]["close"], hist[-3]["close"], hist[-4]["close"]]
+    assert len(r["prev"]) == 30 and r["prev"][-1]["date"] == hist[-31]["date"]
+    year = [c for c in hist if c["date"] > "2025-12-04"]
+    assert r["low52"] == min(c["low"] for c in year) and r["high52"] == max(c["high"] for c in year)
+    assert r["pctFromTarget"] == round((r["current"] - 100) / 100 * 100, 2)
+
+
+def test_weekend_date_uses_last_trading_day(env):
+    r = sheets.build_rows([{"symbol": "X.NS", "name": "X"}], date(2026, 11, 29))[0]  # Sunday
+    assert r["priceDate"] == "2026-11-27"
+
+
+def test_errors_per_stock(env):
+    r = sheets.build_rows([{"symbol": "NODATA.NS", "name": "None"}], date(2026, 12, 4))[0]
+    assert r["error"] == "No price data" and r["current"] is None
+    env.fail = True
+    data.cache.clear()
+    r = sheets.build_rows([{"symbol": "X.NS", "name": "X"}], date(2026, 12, 4))[0]
+    assert r["error"] == "Price source unavailable"
+
+
+def test_missing_day_stays_aligned(env):
+    """A stock missing a day in the source gets a blank in that date's column, not a shifted value."""
+    rows = [
+        {"sr": 1, "name": "A", "symbol": "A.NS", "target": None, "current": 10, "priceDate": "2026-12-04",
+         "low52": 1, "high52": 20, "prev": [{"date": "2026-12-03", "close": 9}, {"date": "2026-12-02", "close": 8}],
+         "pctFromTarget": None, "error": None},
+        {"sr": 2, "name": "B", "symbol": "B.NS", "target": None, "current": 5, "priceDate": "2026-12-04",
+         "low52": 1, "high52": 20, "prev": [{"date": "2026-12-02", "close": 4}], "pctFromTarget": None, "error": None},
+    ]
+    ws = xlsx(sheets.write_workbook(rows, date(2026, 12, 4), rebuilt=False))["Stocks"]
+    assert [ws["G2"].value, ws["H2"].value] == [9, 8]
+    assert [ws["G3"].value, ws["H3"].value] == [None, 4]
+    assert ws["J3"].value is None and ws["K3"].value == 4
+
+
+def test_workbook_layout(env):
+    lid = db.create_list()
+    db.update_target(lid, db.list_stocks(lid)[0]["id"], 1.0)  # far below price -> target reached, green
+    wb = xlsx(sheets.workbook_bytes(sheets.generate(lid, date(2026, 12, 4))))
+    ws = wb["Stocks"]
+    head = [c.value for c in ws[1]]
+    assert head[:9] == sheets.HEADERS
+    assert head[9].startswith("Day -1\n") and head[38].startswith("Day -30\n")
+    assert head[39:] == ["% From Target", "Symbol", "Price Date"]
+    assert ws.max_row == 4
+    assert ws["B2"].value == "Reliance Industries Limited" and ws["A4"].value == 3
+    assert ws["G2"].value == ws["J2"].value  # previous 1st day == Day -1
+    assert ws["C2"].fill.fgColor.rgb.endswith("C6EFCE")
+    assert ws.freeze_panes == "C2"
+    assert wb["Info"]["B1"].value == "2026-12-04"
+
+
+# ---------------------------------------------------------------- personal lists
+
+def test_new_list_is_seeded_from_book1(client, lid):
+    assert [s["symbol"] for s in client.get(f"/api/lists/{lid}/stocks").json()] == ["RELIANCE.NS", "TCS.NS", "APOLLOHOSP.NS"]
+    assert client.get(f"/api/lists/{lid}").json()["today"] == "2026-12-04"
+
+
+def test_lists_are_private_to_their_link(client, lid):
+    other = client.post("/api/lists").json()["id"]
+    assert other != lid
+    client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS"})
+    assert len(client.get(f"/api/lists/{lid}/stocks").json()) == 4
+    assert len(client.get(f"/api/lists/{other}/stocks").json()) == 3
+    # a stock id from one list can't be changed through another list's link
+    sid = client.get(f"/api/lists/{lid}/stocks").json()[0]["id"]
+    assert client.delete(f"/api/lists/{other}/stocks/{sid}").status_code == 404
+    assert client.patch(f"/api/lists/{other}/stocks/{sid}", json={"targetPrice": 5}).status_code == 404
+
+
+def test_unknown_or_bad_list_link(client):
+    assert client.get("/api/lists/doesNotExist123/stocks").status_code == 404
+    assert client.get("/api/lists/bad!id/stocks").status_code == 404
+
+
+def test_api_stock_crud(client, lid):
+    r = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "infy", "targetPrice": 1800})
+    assert r.status_code == 201
+    s = r.json()
+    assert s["symbol"] == "INFY.NS" and s["name"] == "Infosys Limited" and s["targetPrice"] == 1800
+    assert client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS"}).status_code == 409
+    assert client.post(f"/api/lists/{lid}/stocks", json={"symbol": "AAPL.US"}).status_code == 422
+    assert client.post(f"/api/lists/{lid}/stocks", json={"symbol": "X.NS", "targetPrice": -5}).status_code == 422
+    assert client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"targetPrice": None}).json()["targetPrice"] is None
+    assert client.delete(f"/api/lists/{lid}/stocks/{s['id']}").status_code == 204
+    assert client.delete(f"/api/lists/{lid}/stocks/{s['id']}").status_code == 404
+
+
+def test_stock_limit(client, lid, monkeypatch):
+    monkeypatch.setattr(db, "MAX_STOCKS", 3)
+    assert client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS"}).status_code == 422
+
+
+def test_new_list_rate_limit(client):
+    for _ in range(20):
+        assert client.post("/api/lists").status_code == 201
+    assert client.post("/api/lists").status_code == 429
+
+
+# ---------------------------------------------------------------- sheets
+
+def test_api_sheets_by_date(client, env, lid):
+    assert client.get(f"/api/lists/{lid}/sheets").json() == {"today": "2026-12-04", "sheets": []}
+    p = client.post(f"/api/lists/{lid}/sheets/refresh").json()
+    assert p["date"] == "2026-12-04" and not p["rebuilt"] and len(p["rows"]) == 3
+
+    old = client.get(f"/api/lists/{lid}/sheets/2026-10-15").json()
+    assert old["rebuilt"] and old["rows"][0]["priceDate"] == "2026-10-15"
+    calls = env.calls
+    data.cache.clear()
+    client.get(f"/api/lists/{lid}/sheets/2026-10-15")
+    assert env.calls == calls  # served from the saved sheet, no new price download
+
+    listed = client.get(f"/api/lists/{lid}/sheets").json()["sheets"]
+    assert [s["date"] for s in listed] == ["2026-12-04", "2026-10-15"]
+
+    r = client.get(f"/api/lists/{lid}/sheets/2026-10-15/download")
+    assert r.status_code == 200
+    assert 'filename="stocks_2026-10-15.xlsx"' in r.headers["content-disposition"]
+    assert xlsx(r.content)["Info"]["B1"].value == "2026-10-15"
+
+
+def test_api_sheet_date_validation(client, lid):
+    assert client.get(f"/api/lists/{lid}/sheets/2026-12-05").status_code == 400  # future
+    assert client.get(f"/api/lists/{lid}/sheets/not-a-date").status_code == 400
+    assert client.get(f"/api/lists/{lid}/sheets/1999-01-01/download").status_code == 400
+
+
+def test_page_served(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "Stock Excel" in r.text and "Your private link" in r.text
+
+
+# ---------------------------------------------------------------- daily job
+
+def test_cron_requires_secret(client):
+    assert client.post("/api/cron/daily").status_code == 403
+    assert client.post("/api/cron/daily", headers={"X-Cron-Secret": "wrong"}).status_code == 403
+
+
+def test_cron_generates_for_active_lists(client, lid):
+    empty = client.post("/api/lists").json()["id"]
+    for s in client.get(f"/api/lists/{empty}/stocks").json():
+        client.delete(f"/api/lists/{empty}/stocks/{s['id']}")
+    r = client.post("/api/cron/daily", headers={"X-Cron-Secret": "test-secret"})
+    assert r.status_code == 202 and r.json()["started"]
+    assert [s["date"] for s in client.get(f"/api/lists/{lid}/sheets").json()["sheets"]] == ["2026-12-04"]
+    assert client.get(f"/api/lists/{empty}/sheets").json()["sheets"] == []  # no stocks, nothing saved
+
+
+def test_cron_skips_weekend(client, monkeypatch):
+    monkeypatch.setattr(timeutil, "now_ist", lambda: datetime(2026, 12, 5, 16, 15, tzinfo=timeutil.IST))
+    assert client.post("/api/cron/daily", headers={"X-Cron-Secret": "test-secret"}).json()["skipped"] == "weekend"
+
+
+def test_inactive_lists_skipped_and_pruned(env):
+    from sqlalchemy import update
+    active, idle = db.create_list(), db.create_list()
+    sheets.generate(idle, date(2026, 12, 3))
+    with db.engine().begin() as c:
+        c.execute(update(db.lists).where(db.lists.c.id == idle)
+                  .values(last_seen=datetime.now(timeutil.IST) - timedelta(days=200)))
+    assert db.active_list_ids() == [active]
+    result = sheets.generate_all(date(2026, 12, 4))
+    assert result["lists"] == 1 and result["pruned"] == 1
+    assert db.list_snapshots(idle) == []
+
+
+def test_local_daily_job(env, monkeypatch):
+    from app import daily
+    lid = db.create_list()
+    monkeypatch.setattr("sys.argv", ["daily"])
+    assert daily.main() == 0
+    assert [s["date"] for s in db.list_snapshots(lid)] == ["2026-12-04"]
+
+
+def test_postgres_url_uses_psycopg(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://u:p@host/db?sslmode=require")
+    assert db.database_url() == "postgresql+psycopg://u:p@host/db?sslmode=require"
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host/db")
+    assert db.database_url().startswith("postgresql+psycopg://")

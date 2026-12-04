@@ -1,0 +1,190 @@
+"""Storage: SQLite on your PC, Postgres online (set DATABASE_URL). One personal stock list per visitor."""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Integer, MetaData, String, Table, Text,
+                        UniqueConstraint, create_engine, delete, func, insert, select, update)
+from sqlalchemy.engine import Engine
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_STOCKS = 50
+
+# The three stocks from the original Book1.xlsx; every new list starts with them.
+SEED = [
+    ("RELIANCE.NS", "Reliance Industries Limited"),
+    ("TCS.NS", "Tata Consultancy Services Limited"),
+    ("APOLLOHOSP.NS", "Apollo Hospitals Enterprise Limited"),
+]
+
+meta = MetaData()
+lists = Table(
+    "lists", meta,
+    Column("id", String(40), primary_key=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("last_seen", DateTime(timezone=True), nullable=False),
+)
+stocks = Table(
+    "stocks", meta,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("list_id", String(40), ForeignKey("lists.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("symbol", String(40), nullable=False),
+    Column("name", String(200), nullable=False),
+    Column("target_price", Float),
+    Column("position", Integer, nullable=False),
+    UniqueConstraint("list_id", "symbol"),
+)
+snapshots = Table(
+    "snapshots", meta,
+    Column("list_id", String(40), ForeignKey("lists.id", ondelete="CASCADE"), primary_key=True),
+    Column("day", String(10), primary_key=True),
+    Column("generated_at", String(40), nullable=False),
+    Column("rebuilt", Boolean, nullable=False),
+    Column("payload", Text, nullable=False),
+)
+
+_engine: Engine | None = None
+
+
+def data_dir() -> Path:
+    d = Path(os.environ.get("STOCK_EXCEL_DATA", ROOT / "data"))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def database_url() -> str:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if not url:
+        return f"sqlite:///{(data_dir() / 'app.db').as_posix()}"
+    # Neon/Render give postgres:// or postgresql:// URLs; use the psycopg 3 driver.
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
+def engine() -> Engine:
+    global _engine
+    if _engine is None:
+        url = database_url()
+        kw = {"pool_pre_ping": True} if url.startswith("postgresql") else {}
+        _engine = create_engine(url, **kw)
+    return _engine
+
+
+def reset_engine() -> None:
+    """Tests: forget the engine so a new DATABASE_URL / data folder takes effect."""
+    global _engine
+    if _engine is not None:
+        _engine.dispose()
+    _engine = None
+
+
+def init_db() -> None:
+    meta.create_all(engine())
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------- lists
+
+def create_list(seed: bool = True) -> str:
+    list_id = secrets.token_urlsafe(9)  # 12 characters, hard to guess
+    with engine().begin() as c:
+        c.execute(insert(lists).values(id=list_id, created_at=_now(), last_seen=_now()))
+        if seed:
+            for i, (sym, name) in enumerate(SEED, start=1):
+                c.execute(insert(stocks).values(list_id=list_id, symbol=sym, name=name, position=i))
+    return list_id
+
+
+def touch_list(list_id: str) -> bool:
+    """Mark the list as used now; False if it doesn't exist."""
+    with engine().begin() as c:
+        return c.execute(update(lists).where(lists.c.id == list_id).values(last_seen=_now())).rowcount > 0
+
+
+def list_exists(list_id: str) -> bool:
+    with engine().connect() as c:
+        return c.execute(select(lists.c.id).where(lists.c.id == list_id)).first() is not None
+
+
+def active_list_ids(days: int = 30) -> list[str]:
+    """Lists with at least one stock that were opened in the last `days` days."""
+    since = _now() - timedelta(days=days)
+    q = (select(lists.c.id).where(lists.c.last_seen >= since)
+         .where(lists.c.id.in_(select(stocks.c.list_id))))
+    with engine().connect() as c:
+        return [r[0] for r in c.execute(q)]
+
+
+def prune_inactive(days: int = 180) -> int:
+    """Remove saved sheets of lists nobody has opened for `days` days (keeps the list itself)."""
+    old = select(lists.c.id).where(lists.c.last_seen < _now() - timedelta(days=days))
+    with engine().begin() as c:
+        return c.execute(delete(snapshots).where(snapshots.c.list_id.in_(old))).rowcount
+
+
+# ---------------------------------------------------------------- stocks
+
+def _out(r) -> dict:
+    return {"id": r.id, "symbol": r.symbol, "name": r.name, "targetPrice": r.target_price}
+
+
+def list_stocks(list_id: str) -> list[dict]:
+    q = select(stocks).where(stocks.c.list_id == list_id).order_by(stocks.c.position, stocks.c.id)
+    with engine().connect() as c:
+        return [_out(r) for r in c.execute(q)]
+
+
+def add_stock(list_id: str, symbol: str, name: str, target: float | None) -> dict:
+    with engine().begin() as c:
+        pos = c.execute(select(func.coalesce(func.max(stocks.c.position), 0))
+                        .where(stocks.c.list_id == list_id)).scalar() + 1
+        new_id = c.execute(insert(stocks).values(list_id=list_id, symbol=symbol, name=name,
+                                                 target_price=target, position=pos)).inserted_primary_key[0]
+        return _out(c.execute(select(stocks).where(stocks.c.id == new_id)).one())
+
+
+def update_target(list_id: str, stock_id: int, target: float | None) -> dict | None:
+    where = (stocks.c.id == stock_id) & (stocks.c.list_id == list_id)
+    with engine().begin() as c:
+        c.execute(update(stocks).where(where).values(target_price=target))
+        r = c.execute(select(stocks).where(where)).first()
+        return _out(r) if r else None
+
+
+def delete_stock(list_id: str, stock_id: int) -> bool:
+    with engine().begin() as c:
+        return c.execute(delete(stocks).where((stocks.c.id == stock_id) & (stocks.c.list_id == list_id))).rowcount > 0
+
+
+# ---------------------------------------------------------------- saved sheets
+
+def save_snapshot(list_id: str, day: str, payload: dict) -> None:
+    row = {"generated_at": payload["generatedAt"], "rebuilt": payload["rebuilt"], "payload": json.dumps(payload)}
+    where = (snapshots.c.list_id == list_id) & (snapshots.c.day == day)
+    with engine().begin() as c:
+        if c.execute(update(snapshots).where(where).values(**row)).rowcount == 0:
+            c.execute(insert(snapshots).values(list_id=list_id, day=day, **row))
+
+
+def get_snapshot(list_id: str, day: str) -> dict | None:
+    q = select(snapshots.c.payload).where((snapshots.c.list_id == list_id) & (snapshots.c.day == day))
+    with engine().connect() as c:
+        r = c.execute(q).first()
+    return json.loads(r[0]) if r else None
+
+
+def list_snapshots(list_id: str) -> list[dict]:
+    q = (select(snapshots.c.day, snapshots.c.generated_at, snapshots.c.rebuilt, snapshots.c.payload)
+         .where(snapshots.c.list_id == list_id).order_by(snapshots.c.day.desc()))
+    with engine().connect() as c:
+        return [{"date": r.day, "generatedAt": r.generated_at, "rebuilt": r.rebuilt,
+                 "stocks": len(json.loads(r.payload)["rows"])} for r in c.execute(q)]

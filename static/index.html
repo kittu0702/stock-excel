@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stock Excel</title>
+<style>
+  :root {
+    --bg: #f5f7fa; --card: #ffffff; --text: #1b2430; --muted: #5f6b7a; --line: #e2e7ee;
+    --accent: #1f6feb; --accent-ink: #ffffff; --green: #0f7b3f; --green-bg: #dcf5e6;
+    --red: #b42318; --red-bg: #fde8e7; --head: #1f4e78; --hover: #eef3fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f141a; --card: #171e26; --text: #e6edf3; --muted: #94a2b3; --line: #2a3441;
+      --accent: #4c8dff; --accent-ink: #0b1220; --green: #4ad187; --green-bg: #12301f;
+      --red: #ff8a80; --red-bg: #3a1714; --head: #24476b; --hover: #1d2733;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 18px 16px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  main { max-width: 1200px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+  .card h2 { margin: 0 0 12px; font-size: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, button { font: inherit; }
+  input[type=text], input[type=number], input[type=date] {
+    padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text);
+  }
+  button { padding: 8px 14px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button:disabled { opacity: .55; cursor: default; }
+  button.link { border: 0; background: none; color: var(--red); padding: 4px 8px; }
+  .search { position: relative; flex: 1 1 280px; }
+  .search input { width: 100%; }
+  .results { position: absolute; z-index: 5; left: 0; right: 0; top: 100%; margin-top: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; list-style: none; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.15); max-height: 320px; overflow: auto; }
+  .results li { padding: 8px 10px; border-radius: 6px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
+  .results li[aria-selected=true], .results li:hover { background: var(--hover); }
+  .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .target-input { width: 110px; }
+  #stocks td:nth-child(2) { white-space: normal; min-width: 140px; }
+  .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .scroll table th { position: sticky; top: 0; background: var(--head); color: #fff; white-space: normal; min-width: 90px; }
+  .scroll table td:nth-child(2), .scroll table th:nth-child(2) { position: sticky; left: 0; background: var(--card); z-index: 1; }
+  .scroll table th:nth-child(2) { background: var(--head); z-index: 2; }
+  .hit { background: var(--green-bg); color: var(--green); font-weight: 600; }
+  .pos { color: var(--green); font-weight: 600; } .neg { color: var(--red); }
+  .muted { color: var(--muted); font-size: 13px; }
+  .banner { padding: 10px 12px; border-radius: 8px; background: var(--red-bg); color: var(--red); display: none; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 13px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; }
+  .chip.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .split { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 900px) { .split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+  footer { text-align: center; color: var(--muted); font-size: 12px; padding: 8px 16px 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Stock Excel</h1>
+  <p>Your stock list becomes an Excel sheet every trading day. Pick any date to download that day's sheet.</p>
+</header>
+<main>
+  <div class="banner" id="error" role="alert"></div>
+
+  <section class="card linkbox" aria-labelledby="link-h">
+    <h2 id="link-h">Your private link</h2>
+    <p class="muted" style="margin:0 0 8px">This list is yours. Bookmark this link to come back from any device. Anyone you share it with can see and change this list.</p>
+    <div class="row">
+      <input type="text" id="mylink" readonly aria-label="Your private link" style="flex:1 1 320px">
+      <button id="copy">Copy link</button>
+      <button id="newlist" title="Start a separate list with its own link">New list</button>
+    </div>
+  </section>
+
+  <div class="split">
+    <section class="card" aria-labelledby="stocks-h">
+      <h2 id="stocks-h">My stocks</h2>
+      <div class="row" style="margin-bottom:12px">
+        <div class="search">
+          <input type="text" id="q" placeholder="Add a stock: type a name, e.g. Infosys" autocomplete="off"
+                 role="combobox" aria-expanded="false" aria-controls="results" aria-label="Search stocks">
+          <ul class="results" id="results" role="listbox" hidden></ul>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>#</th><th>Stock</th><th>Symbol</th><th class="num">Target price (₹)</th><th></th></tr></thead>
+          <tbody id="stocks"></tbody>
+        </table>
+      </div>
+      <p class="muted">New stocks appear in the next sheet. Click Refresh to include them today.</p>
+    </section>
+
+    <section class="card" aria-labelledby="sheet-h">
+      <h2 id="sheet-h">Excel sheets</h2>
+      <div class="row" style="margin-bottom:10px">
+        <button class="primary" id="refresh">Refresh today's sheet</button>
+        <button id="dl-today">Download today's Excel</button>
+      </div>
+      <p class="muted" id="today-status">Loading…</p>
+      <div class="row" style="margin:14px 0 10px">
+        <label for="pick">Any date:</label>
+        <input type="date" id="pick">
+        <button id="view">View</button>
+        <button class="primary" id="dl-date">Download Excel</button>
+      </div>
+      <p class="muted">Saved days:</p>
+      <div class="chips" id="saved"></div>
+    </section>
+  </div>
+
+  <section class="card" aria-labelledby="prev-h">
+    <h2 id="prev-h">Preview <span class="muted" id="prev-sub"></span></h2>
+    <div class="scroll"><table id="preview"></table></div>
+  </section>
+</main>
+<footer>Prices from Yahoo Finance and may be delayed. For information only — not investment advice.</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (v) => v == null ? "—" : Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let today = null, current = null, LIST = null;
+const base = () => `/api/lists/${encodeURIComponent(LIST)}`;
+const store = {
+  get() { try { return localStorage.getItem("stockExcelList"); } catch { return null; } },
+  set(v) { try { localStorage.setItem("stockExcelList", v); } catch {} },
+};
+
+// Each visitor has a personal list. The id lives in the address (?list=...) and is remembered in this browser.
+async function resolveList() {
+  const fromUrl = new URLSearchParams(location.search).get("list");
+  for (const id of [fromUrl, store.get()]) {
+    if (!id) continue;
+    try { await api(`/api/lists/${encodeURIComponent(id)}`); return useList(id); } catch {}
+  }
+  if (fromUrl) showError(new Error("That list link wasn't found, so a new list was started for you."));
+  const { id } = await api("/api/lists", { method: "POST" });
+  useList(id);
+}
+function useList(id) {
+  LIST = id; store.set(id);
+  const url = `${location.origin}/?list=${encodeURIComponent(id)}`;
+  history.replaceState(null, "", url);
+  $("mylink").value = url;
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { const j = await res.json(); msg = typeof j.detail === "string" ? j.detail : (j.detail || []).map((d) => d.msg).join("; "); } catch {}
+    throw new Error(msg || "Request failed");
+  }
+  return res.status === 204 ? null : res.json();
+}
+function showError(e) { const b = $("error"); b.textContent = e ? e.message || String(e) : ""; b.style.display = e ? "block" : "none"; }
+
+// ---------- stock list
+async function loadStocks() {
+  const list = await api(`${base()}/stocks`);
+  $("stocks").innerHTML = list.length ? list.map((s, i) => `
+    <tr>
+      <td>${i + 1}</td><td>${esc(s.name)}</td><td><span class="tag">${esc(s.symbol)}</span></td>
+      <td class="num"><input class="target-input" type="number" min="0" step="0.05" data-id="${s.id}"
+           value="${s.targetPrice ?? ""}" placeholder="optional" aria-label="Target price for ${esc(s.name)}"></td>
+      <td><button class="link" data-del="${s.id}" aria-label="Remove ${esc(s.name)}">Remove</button></td>
+    </tr>`).join("") : `<tr><td colspan="5" class="muted">No stocks yet. Search above to add one.</td></tr>`;
+}
+$("stocks").addEventListener("change", async (e) => {
+  const id = e.target.dataset.id; if (!id) return;
+  const v = e.target.value.trim();
+  try { showError(); await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify({ targetPrice: v ? Number(v) : null }) }); }
+  catch (err) { showError(err); }
+});
+$("stocks").addEventListener("click", async (e) => {
+  const id = e.target.dataset.del; if (!id) return;
+  if (!confirm("Remove this stock from your list? Past sheets are not changed.")) return;
+  try { showError(); await api(`${base()}/stocks/${id}`, { method: "DELETE" }); await loadStocks(); } catch (err) { showError(err); }
+});
+
+// ---------- search
+let timer, items = [], active = -1;
+function renderResults() {
+  const ul = $("results");
+  ul.hidden = !items.length; $("q").setAttribute("aria-expanded", String(!!items.length));
+  ul.innerHTML = items.map((r, i) => `<li role="option" data-i="${i}" aria-selected="${i === active}">
+    <span>${esc(r.name)}</span><span class="tag">${esc(r.symbol)}</span></li>`).join("");
+}
+$("q").addEventListener("input", () => {
+  clearTimeout(timer);
+  const q = $("q").value.trim();
+  if (!q) { items = []; renderResults(); return; }
+  timer = setTimeout(async () => {
+    try { items = await api(`/api/search?q=${encodeURIComponent(q)}`); active = items.length ? 0 : -1; renderResults(); }
+    catch (err) { showError(err); }
+  }, 300);
+});
+$("q").addEventListener("keydown", (e) => {
+  if (!items.length) return;
+  if (e.key === "ArrowDown") { active = (active + 1) % items.length; renderResults(); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { active = (active - 1 + items.length) % items.length; renderResults(); e.preventDefault(); }
+  else if (e.key === "Enter" && active >= 0) { addStock(items[active]); e.preventDefault(); }
+  else if (e.key === "Escape") { items = []; renderResults(); }
+});
+$("results").addEventListener("mousedown", (e) => { const li = e.target.closest("li"); if (li) addStock(items[+li.dataset.i]); });
+$("q").addEventListener("blur", () => setTimeout(() => { items = []; renderResults(); }, 150));
+async function addStock(r) {
+  items = []; renderResults(); $("q").value = "";
+  try { showError(); await api(`${base()}/stocks`, { method: "POST", body: JSON.stringify({ symbol: r.symbol, name: r.name }) }); await loadStocks(); }
+  catch (err) { showError(err); }
+}
+
+// ---------- sheets
+async function loadSaved() {
+  const res = await api(`${base()}/sheets`);
+  today = res.today;
+  if (!$("pick").value) $("pick").value = today;
+  $("pick").max = today;
+  const t = res.sheets.find((s) => s.date === today);
+  $("today-status").textContent = t
+    ? `Today's sheet saved at ${new Date(t.generatedAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })} · ${t.stocks} stocks`
+    : "Today's sheet hasn't been made yet. It's created automatically at 4:15 PM on weekdays, or press Refresh.";
+  $("saved").innerHTML = res.sheets.length ? res.sheets.map((s) =>
+    `<button class="chip ${s.date === current ? "active" : ""}" data-date="${s.date}" title="${s.rebuilt ? "Rebuilt from history" : "Daily update"}">${s.date}</button>`).join("")
+    : `<span class="muted">None yet</span>`;
+}
+$("saved").addEventListener("click", (e) => { const d = e.target.dataset.date; if (d) { $("pick").value = d; view(d); } });
+
+function renderPreview(p) {
+  current = p.date;
+  $("prev-sub").textContent = `· ${p.date}${p.rebuilt ? " (rebuilt from history)" : ""}`;
+  const days = p.prevDates.map((d, i) => `<th class="num">Day -${i + 1}<br>${new Date(d).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</th>`).join("");
+  const head = `<tr><th>Sr.</th><th>Stock</th><th class="num">Current</th><th class="num">Target</th><th class="num">52W Low</th>
+    <th class="num">52W High</th><th class="num">Prev 1st day</th><th class="num">Prev 2nd day</th><th class="num">Prev 3rd day</th>
+    ${days}<th class="num">% from target</th></tr>`;
+  const body = p.rows.map((r) => {
+    if (r.error) return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td colspan="${8 + p.prevDates.length}" class="neg">${esc(r.error)}</td></tr>`;
+    const byDate = Object.fromEntries(r.prev.map((x) => [x.date, x.close]));
+    const hit = r.pctFromTarget != null && r.pctFromTarget >= 0;
+    return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td class="num ${hit ? "hit" : ""}">${fmt(r.current)}</td>
+      <td class="num">${fmt(r.target)}</td><td class="num">${fmt(r.low52)}</td><td class="num">${fmt(r.high52)}</td>
+      ${p.prevDates.slice(0, 3).map((d) => `<td class="num">${fmt(byDate[d])}</td>`).join("")}
+      ${p.prevDates.map((d) => `<td class="num">${fmt(byDate[d])}</td>`).join("")}
+      <td class="num ${r.pctFromTarget == null ? "" : hit ? "pos" : "neg"}">${r.pctFromTarget == null ? "—" : (r.pctFromTarget > 0 ? "+" : "") + r.pctFromTarget.toFixed(2) + "%"}</td></tr>`;
+  }).join("");
+  $("preview").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="9" class="muted">No stocks in this sheet</td></tr>`}</tbody>`;
+}
+
+async function busy(btn, fn) {
+  const label = btn.textContent; btn.disabled = true; btn.textContent = "Working…";
+  try { showError(); await fn(); } catch (err) { showError(err); } finally { btn.disabled = false; btn.textContent = label; }
+}
+async function view(d) {
+  $("preview").innerHTML = `<tbody><tr><td class="muted">Loading ${esc(d)}… (a date that was never saved is rebuilt from price history, which takes a few seconds)</td></tr></tbody>`;
+  renderPreview(await api(`${base()}/sheets/${d}`)); await loadSaved();
+}
+function download(d) { window.location.href = `${base()}/sheets/${d}/download`; setTimeout(loadSaved, 6000); }
+
+$("refresh").addEventListener("click", (e) => busy(e.target, async () => { renderPreview(await api(`${base()}/sheets/refresh`, { method: "POST" })); await loadSaved(); }));
+$("copy").addEventListener("click", async (e) => {
+  try { await navigator.clipboard.writeText($("mylink").value); e.target.textContent = "Copied"; }
+  catch { $("mylink").select(); e.target.textContent = "Press Ctrl+C"; }
+  setTimeout(() => (e.target.textContent = "Copy link"), 2000);
+});
+$("newlist").addEventListener("click", async () => {
+  if (!confirm("Start a new list with a new link? Keep your current link if you want to come back to this list.")) return;
+  try { showError(); const { id } = await api("/api/lists", { method: "POST" }); location.href = `/?list=${encodeURIComponent(id)}`; }
+  catch (err) { showError(err); }
+});
+$("dl-today").addEventListener("click", () => download(today));
+$("view").addEventListener("click", (e) => busy(e.target, () => view($("pick").value)));
+$("dl-date").addEventListener("click", () => { if ($("pick").value) download($("pick").value); });
+
+(async () => {
+  try {
+    $("today-status").textContent = "Loading… (the free server may take up to a minute to wake up)";
+    await resolveList();
+    await Promise.all([loadStocks(), loadSaved()]);
+    const res = await api(`${base()}/sheets`);
+    if (res.sheets.length) await view(res.sheets[0].date);
+    else $("preview").innerHTML = `<tbody><tr><td class="muted">No sheets yet. Press “Refresh today's sheet”.</td></tr></tbody>`;
+  } catch (err) { showError(err); }
+})();
+</script>
+</body>
+</html>
