@@ -9,3 +9,6 @@ data/
 stock-tracker/
 .neon
 .env.local
+
+.vercel
+.env*
