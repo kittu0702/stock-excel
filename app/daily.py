@@ -1,6 +1,6 @@
 """Daily job on your own PC (Windows Task Scheduler):  python -m app.daily
 
-Online, GitHub Actions calls POST /api/cron/daily instead. Both create today's sheet, on weekdays,
+Online, Vercel Cron calls GET /api/cron/daily instead (see vercel.json). Both create today's sheet, on weekdays,
 for every list opened in the last 30 days.
 """
 from __future__ import annotations

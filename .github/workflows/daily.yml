@@ -1,10 +1,8 @@
-# Creates today's sheet for every active list at 4:15 PM IST, Monday-Friday.
-# Needs two repository secrets: APP_URL (e.g. https://stock-excel.onrender.com) and CRON_SECRET (same as on Render).
-name: Daily sheets
+# Manual backup for the daily job. The schedule itself runs on Vercel (vercel.json, 4:15 PM IST Mon-Fri).
+# Needs two repository secrets: APP_URL (e.g. https://stock-excel.vercel.app) and CRON_SECRET (same as on Vercel).
+name: Daily sheets (manual)
 
 on:
-  schedule:
-    - cron: "45 10 * * 1-5" # 10:45 UTC = 16:15 IST (GitHub may start it a few minutes late)
   workflow_dispatch: {}
 
 jobs:

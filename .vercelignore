@@ -1,0 +1,11 @@
+# Not uploaded to Vercel
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+stock-tracker/
+tests/
+.env
+.env.*
+.neon
+.claude/

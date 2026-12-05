@@ -226,9 +226,17 @@ def test_cron_generates_for_active_lists(client, lid):
     for s in client.get(f"/api/lists/{empty}/stocks").json():
         client.delete(f"/api/lists/{empty}/stocks/{s['id']}")
     r = client.post("/api/cron/daily", headers={"X-Cron-Secret": "test-secret"})
-    assert r.status_code == 202 and r.json()["started"]
+    assert r.status_code == 200 and r.json()["lists"] == 1 and r.json()["failed"] == 0
     assert [s["date"] for s in client.get(f"/api/lists/{lid}/sheets").json()["sheets"]] == ["2026-12-04"]
     assert client.get(f"/api/lists/{empty}/sheets").json()["sheets"] == []  # no stocks, nothing saved
+
+
+def test_cron_get_with_bearer_for_vercel(client, lid):
+    assert client.get("/api/cron/daily").status_code == 403
+    assert client.get("/api/cron/daily", headers={"Authorization": "Bearer wrong"}).status_code == 403
+    r = client.get("/api/cron/daily", headers={"Authorization": "Bearer test-secret"})
+    assert r.status_code == 200 and r.json()["lists"] == 1
+    assert [s["date"] for s in client.get(f"/api/lists/{lid}/sheets").json()["sheets"]] == ["2026-12-04"]
 
 
 def test_cron_skips_weekend(client, monkeypatch):

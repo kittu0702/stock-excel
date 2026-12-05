@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -192,18 +192,28 @@ def download_sheet(list_id: str, day: str, request: Request):
     )
 
 
-# ---------------------------------------------------------------- daily job (called by GitHub Actions)
+# ---------------------------------------------------------------- daily job
+# Runs inside the request (serverless hosts such as Vercel stop work once the response is sent).
+# Vercel Cron calls GET with "Authorization: Bearer <CRON_SECRET>"; other schedulers may POST with X-Cron-Secret.
 
-@app.post("/api/cron/daily", status_code=202)
-def cron_daily(background: BackgroundTasks, x_cron_secret: str = Header(default="")):
+def _run_daily(given: str) -> dict:
     secret = os.environ.get("CRON_SECRET", "")
-    if not secret or not hmac.compare_digest(x_cron_secret, secret):
+    if not secret or not hmac.compare_digest(given.encode(), secret.encode()):
         raise HTTPException(403, "Forbidden")
     today = timeutil.today_ist()
     if today.weekday() >= 5:
         return {"date": today.isoformat(), "skipped": "weekend"}
-    background.add_task(sheets.generate_all, today)
-    return {"date": today.isoformat(), "started": True}
+    return sheets.generate_all(today)
+
+
+@app.get("/api/cron/daily")
+def cron_daily_vercel(authorization: str = Header(default="")):
+    return _run_daily(authorization.removeprefix("Bearer "))
+
+
+@app.post("/api/cron/daily")
+def cron_daily(x_cron_secret: str = Header(default="")):
+    return _run_daily(x_cron_secret)
 
 
 @app.get("/healthz")
