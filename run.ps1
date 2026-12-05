@@ -14,4 +14,7 @@ if (-not (Test-Path $py)) {
 Start-Job { Start-Sleep -Seconds 3; Start-Process "http://127.0.0.1:8010" } | Out-Null
 Write-Host "Stock Excel running at http://127.0.0.1:8010  (Ctrl+C to stop)" -ForegroundColor Green
 Set-Location $root
-& $py -m uvicorn app.main:app --host 127.0.0.1 --port 8010
+# .env.local (written by `neon init`) holds DATABASE_URL for Neon; without it the app uses data\app.db.
+$envArgs = @()
+if (Test-Path (Join-Path $root ".env.local")) { $envArgs = @("--env-file", ".env.local") }
+& $py -m uvicorn app.main:app --host 127.0.0.1 --port 8010 @envArgs

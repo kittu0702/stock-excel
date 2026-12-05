@@ -7,3 +7,5 @@ data/
 .claude/
 # the earlier, separate stock-tracker app that was copied into this folder
 stock-tracker/
+.neon
+.env.local

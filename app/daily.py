@@ -30,4 +30,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    db.load_env_file()  # use the Neon DATABASE_URL from .env.local when present
     sys.exit(main())

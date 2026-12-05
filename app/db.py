@@ -56,6 +56,18 @@ def data_dir() -> Path:
     return d
 
 
+def load_env_file(path: Path | None = None) -> bool:
+    """Load KEY=VALUE pairs from .env.local (written by `neon init`) without overriding real env vars.
+
+    Called only by entry points (the daily job); importing the app never reads it, so tests stay on SQLite.
+    """
+    path = path or ROOT / ".env.local"
+    if not path.exists():
+        return False
+    from dotenv import load_dotenv  # installed with uvicorn[standard]
+    return load_dotenv(path, override=False)
+
+
 def database_url() -> str:
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
