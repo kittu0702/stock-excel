@@ -116,7 +116,7 @@
           <tbody id="stocks"></tbody>
         </table>
       </div>
-      <p class="muted">New stocks appear in the next sheet. Click Refresh to include them today.</p>
+      <p class="muted">Changes show in today's sheet right away. Sheets saved on earlier days stay as they were.</p>
     </section>
 
     <section class="card" aria-labelledby="sheet-h">
@@ -140,6 +140,7 @@
   <section class="card" aria-labelledby="prev-h">
     <h2 id="prev-h">Preview <span class="muted" id="prev-sub"></span></h2>
     <div class="scroll"><table id="preview"></table></div>
+    <p class="muted" id="notes" hidden></p>
   </section>
 
   <section class="card linkbox" aria-labelledby="link-h">
@@ -209,13 +210,13 @@ async function loadStocks(highlightId = null) {
 $("stocks").addEventListener("change", async (e) => {
   const id = e.target.dataset.id; if (!id) return;
   const v = e.target.value.trim();
-  try { showError(); await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify({ targetPrice: v ? Number(v) : null }) }); }
+  try { showError(); await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify({ targetPrice: v ? Number(v) : null }) }); await view(today); }
   catch (err) { showError(err); }
 });
 $("stocks").addEventListener("click", async (e) => {
   const id = e.target.dataset.del; if (!id) return;
   if (!confirm("Remove this stock from your list? Past sheets are not changed.")) return;
-  try { showError(); await api(`${base()}/stocks/${id}`, { method: "DELETE" }); await loadStocks(); } catch (err) { showError(err); }
+  try { showError(); await api(`${base()}/stocks/${id}`, { method: "DELETE" }); await loadStocks(); await view(today); } catch (err) { showError(err); }
 });
 
 // ---------- add a stock: search, pick, optional target, Add
@@ -280,8 +281,9 @@ async function submitAdd() {
       body: JSON.stringify({ symbol: r.symbol, name: r.name, targetPrice: t ? Number(t) : null }) });
     selected = null; $("q").value = ""; $("newtarget").value = "";
     await loadStocks(s.id);
-    addMsg(`✓ Added ${r.name}. Press “Refresh today's sheet” to include it in today's Excel.`, "ok");
+    addMsg(`✓ Added ${r.name}. Its prices are in the preview below and in today's Excel.`, "ok");
     $("q").focus();
+    view(today).catch(showError);
   } catch (err) {
     addMsg(err.message, "bad");
     btn.disabled = false;
@@ -325,6 +327,9 @@ function renderPreview(p) {
       <td class="num ${r.pctFromTarget == null ? "" : hit ? "pos" : "neg"}">${r.pctFromTarget == null ? "—" : (r.pctFromTarget > 0 ? "+" : "") + r.pctFromTarget.toFixed(2) + "%"}</td></tr>`;
   }).join("");
   $("preview").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="9" class="muted">No stocks in this sheet</td></tr>`}</tbody>`;
+  const notes = p.rows.filter((r) => r.note);
+  $("notes").hidden = !notes.length;
+  $("notes").innerHTML = notes.map((r) => `${esc(r.symbol)}: ${esc(r.note)}.`).join("<br>");
 }
 
 async function busy(btn, fn) {

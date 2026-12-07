@@ -36,7 +36,12 @@ class FakeProvider(data.PriceProvider):
             raise data.UpstreamError("down")
         if symbol == "NODATA.NS":
             return []
-        return [c for c in make_history(date(2025, 1, 1), date(2026, 12, 4)) if start.isoformat() <= c["date"] <= end.isoformat()]
+        out = [c for c in make_history(date(2025, 1, 1), date(2026, 12, 4)) if start.isoformat() <= c["date"] <= end.isoformat()]
+        if symbol in ("SHORT.BO", "OTHER.BO"):  # like Yahoo's BSE feed: only recent days
+            out = [c for c in out if c["date"] >= "2026-11-13"]
+        if symbol == "OTHER.BO":  # a different company that shares its ticker with OTHER.NS
+            out = [{**c, "close": c["close"] * 3} for c in out]
+        return out
 
 
 @pytest.fixture
@@ -229,6 +234,40 @@ def test_cron_generates_for_active_lists(client, lid):
     assert r.status_code == 200 and r.json()["lists"] == 1 and r.json()["failed"] == 0
     assert [s["date"] for s in client.get(f"/api/lists/{lid}/sheets").json()["sheets"]] == ["2026-12-04"]
     assert client.get(f"/api/lists/{empty}/sheets").json()["sheets"] == []  # no stocks, nothing saved
+
+
+def test_todays_sheet_follows_changes_to_the_list(client, lid):
+    today = "2026-12-04"
+    client.post(f"/api/lists/{lid}/sheets/refresh")  # today's sheet is saved with the 3 starting stocks
+    added = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "targetPrice": 1800}).json()
+
+    rows = client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"]
+    assert [r["symbol"] for r in rows] == ["RELIANCE.NS", "TCS.NS", "APOLLOHOSP.NS", "INFY.NS"]
+    assert rows[-1]["prev"] and rows[-1]["target"] == 1800
+
+    client.patch(f"/api/lists/{lid}/stocks/{added['id']}", json={"targetPrice": 1900})
+    assert client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"][-1]["target"] == 1900
+
+    client.delete(f"/api/lists/{lid}/stocks/{added['id']}")
+    assert len(client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"]) == 3
+
+
+def test_saved_past_sheet_is_not_rewritten(client, lid):
+    past = client.get(f"/api/lists/{lid}/sheets/2026-11-02").json()
+    client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS"})
+    assert client.get(f"/api/lists/{lid}/sheets/2026-11-02").json() == past
+
+
+def test_incomplete_bse_history_is_filled_from_nse(env):
+    bse, other = sheets.build_rows(
+        [{"name": "Short", "symbol": "SHORT.BO"}, {"name": "Other", "symbol": "OTHER.BO"}], date(2026, 12, 4))
+    nse = sheets.build_rows([{"name": "Short", "symbol": "SHORT.NS"}], date(2026, 12, 4))[0]
+    assert len(bse["prev"]) == 30
+    assert (bse["prev"], bse["low52"], bse["high52"]) == (nse["prev"], nse["low52"], nse["high52"])
+    assert "NSE" in bse["note"]
+    # prices disagree, so it is not the same company: nothing is borrowed, and the sheet says why days are missing
+    assert len(other["prev"]) == 15 and "15" in other["note"]
+    assert nse["note"] is None
 
 
 def test_cron_get_with_bearer_for_vercel(client, lid):

@@ -122,10 +122,34 @@ def search(q: str) -> list[dict]:
     return hit
 
 
+SAME_COMPANY_TOLERANCE = 0.02  # BSE and NSE closes of one company differ by far less than this
+
+
+def _fill_from_nse(symbol: str, bse: list[dict], start: date, end: date) -> list[dict]:
+    """Yahoo's BSE history often covers only a few recent weeks. Fill the missing days from the NSE listing,
+    but only when both agree on the days they share (the same ticker can belong to another company).
+    Filled candles are marked {"nse": True}."""
+    try:
+        nse = history(symbol[:-3] + ".NS", start, end)
+    except UpstreamError as e:
+        log.warning("%s", e)
+        return bse
+    by_date = {c["date"]: c for c in nse}
+    gaps = sorted(abs(c["close"] - by_date[c["date"]]["close"]) / by_date[c["date"]]["close"]
+                  for c in bse if c["date"] in by_date and by_date[c["date"]]["close"])
+    if not gaps or gaps[len(gaps) // 2] > SAME_COMPANY_TOLERANCE:
+        return bse
+    have = {c["date"] for c in bse}
+    filled = bse + [{**c, "nse": True} for c in nse if c["date"] not in have]
+    return sorted(filled, key=lambda c: c["date"])
+
+
 def history(symbol: str, start: date, end: date) -> list[dict]:
     key = ("hist", symbol, start, end)
     hit = cache.get(key)
     if hit is None:
         hit = _provider.history(symbol, start, end)
+        if symbol.endswith(".BO"):
+            hit = _fill_from_nse(symbol, hit, start, end)
         cache.set(key, hit, 600)
     return hit

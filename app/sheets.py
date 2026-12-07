@@ -27,7 +27,7 @@ def build_rows(stocks: list[dict], asof: date) -> list[dict]:
         row = {
             "sr": i, "name": s["name"], "symbol": s["symbol"], "target": s.get("targetPrice"),
             "current": None, "priceDate": None, "low52": None, "high52": None,
-            "prev": [], "pctFromTarget": None, "error": None,
+            "prev": [], "pctFromTarget": None, "error": None, "note": None,
         }
         try:
             hist = data.history(s["symbol"], asof - timedelta(days=LOOKBACK_DAYS), asof)
@@ -49,6 +49,10 @@ def build_rows(stocks: list[dict], asof: date) -> list[dict]:
         row["low52"] = min(c["low"] for c in window)
         row["high52"] = max(c["high"] for c in window)
         row["prev"] = [{"date": c["date"], "close": c["close"]} for c in reversed(hist[:-1])][:PREV_DAYS]
+        if any(c.get("nse") for c in window):
+            row["note"] = "BSE history is incomplete at the source, so missing days use NSE prices"
+        elif len(row["prev"]) < PREV_DAYS:
+            row["note"] = f"The source has only {len(row['prev'])} earlier trading days for this stock"
         if row["target"]:
             row["pctFromTarget"] = round((row["current"] - row["target"]) / row["target"] * 100, 2)
         rows.append(row)
@@ -162,6 +166,10 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
     ]:
         info.append([k, v])
         info.cell(row=info.max_row, column=1).font = Font(bold=True)
+    for r in rows:
+        if r.get("note"):  # sheets saved before notes existed have no "note" key
+            info.append([f"Note: {r['symbol']}", r["note"]])
+            info.cell(row=info.max_row, column=1).font = Font(bold=True)
     info.column_dimensions["A"].width = 32
     info.column_dimensions["B"].width = 80
 
@@ -187,11 +195,21 @@ def generate(list_id: str, asof: date, rebuilt: bool = False) -> dict:
 
 
 def get(list_id: str, asof: date) -> dict:
-    """Saved sheet for a date; a past date that was never saved is rebuilt from price history."""
+    """Saved sheet for a date; a past date that was never saved is rebuilt from price history.
+
+    Today's sheet is rebuilt when the list has changed since it was saved. Past sheets are kept as they were.
+    """
     saved = db.get_snapshot(list_id, asof.isoformat())
-    if saved is not None:
+    if saved is not None and not is_stale(list_id, asof, saved):
         return saved
     return generate(list_id, asof, rebuilt=asof < timeutil.today_ist())
+
+
+def is_stale(list_id: str, asof: date, saved: dict) -> bool:
+    if asof != timeutil.today_ist():
+        return False
+    now = [(s["symbol"], s.get("targetPrice")) for s in db.list_stocks(list_id)]
+    return now != [(r["symbol"], r["target"]) for r in saved["rows"]]
 
 
 def list_saved(list_id: str) -> list[dict]:
