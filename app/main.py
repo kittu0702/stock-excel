@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import categories as categories_mod
 from . import data, db, sheets, timeutil
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -43,8 +44,10 @@ class NewStock(BaseModel):
     targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
 
 
-class TargetUpdate(BaseModel):
+class StockUpdate(BaseModel):
+    """Only the fields that are sent change; category null/empty goes back to automatic."""
     targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+    category: str | None = Field(default=None, max_length=60)
 
 
 # ---------------------------------------------------------------- helpers
@@ -142,12 +145,26 @@ def add_stock(list_id: str, body: NewStock):
         except data.UpstreamError:
             match = None
         name = match["name"] if match else symbol
-    return db.add_stock(list_id, symbol, name, body.targetPrice)
+    return db.add_stock(list_id, symbol, name, body.targetPrice, sheets.find_category(symbol))
+
+
+@app.get("/api/categories")
+def categories():
+    return categories_mod.CATEGORIES
 
 
 @app.patch("/api/lists/{list_id}/stocks/{stock_id}")
-def update_stock(list_id: str, stock_id: int, body: TargetUpdate):
-    s = db.update_target(need_list(list_id), stock_id, body.targetPrice)
+def update_stock(list_id: str, stock_id: int, body: StockUpdate):
+    list_id = need_list(list_id)
+    s = None
+    if "category" in body.model_fields_set:
+        cat = (body.category or "").strip() or None
+        if cat is not None and cat not in categories_mod.CATEGORIES:
+            raise HTTPException(422, "Unknown category")
+        s = db.set_category(list_id, stock_id, cat)
+    if "targetPrice" in body.model_fields_set or s is None:
+        s = db.update_target(list_id, stock_id, body.targetPrice) if "targetPrice" in body.model_fields_set \
+            else db.list_stock(list_id, stock_id)
     if s is None:
         raise HTTPException(404, "Stock not found")
     return s

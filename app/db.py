@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Integer, MetaData, String, Table, Text,
-                        UniqueConstraint, create_engine, delete, func, insert, select, update)
+                        UniqueConstraint, create_engine, delete, func, insert, inspect, select, text, update)
 from sqlalchemy.engine import Engine
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +20,8 @@ SEED = [
     ("TCS.NS", "Tata Consultancy Services Limited"),
     ("APOLLOHOSP.NS", "Apollo Hospitals Enterprise Limited"),
 ]
+
+SEED_CATEGORY = {"RELIANCE.NS": "Oil & Gas", "TCS.NS": "IT & Software", "APOLLOHOSP.NS": "Hospitals & Healthcare"}
 
 meta = MetaData()
 lists = Table(
@@ -36,6 +38,7 @@ stocks = Table(
     Column("name", String(200), nullable=False),
     Column("target_price", Float),
     Column("position", Integer, nullable=False),
+    Column("category", String(60)),
     UniqueConstraint("list_id", "symbol"),
 )
 snapshots = Table(
@@ -98,6 +101,11 @@ def reset_engine() -> None:
 
 def init_db() -> None:
     meta.create_all(engine())
+    # Databases made before categories existed: add the column once (existing stocks stay uncategorised).
+    cols = {c["name"] for c in inspect(engine()).get_columns("stocks")}
+    if "category" not in cols:
+        with engine().begin() as c:
+            c.execute(text("ALTER TABLE stocks ADD COLUMN category VARCHAR(60)"))
 
 
 def _now() -> datetime:
@@ -112,7 +120,8 @@ def create_list(seed: bool = True) -> str:
         c.execute(insert(lists).values(id=list_id, created_at=_now(), last_seen=_now()))
         if seed:
             for i, (sym, name) in enumerate(SEED, start=1):
-                c.execute(insert(stocks).values(list_id=list_id, symbol=sym, name=name, position=i))
+                c.execute(insert(stocks).values(list_id=list_id, symbol=sym, name=name, position=i,
+                                                category=SEED_CATEGORY.get(sym)))
     return list_id
 
 
@@ -146,7 +155,8 @@ def prune_inactive(days: int = 180) -> int:
 # ---------------------------------------------------------------- stocks
 
 def _out(r) -> dict:
-    return {"id": r.id, "symbol": r.symbol, "name": r.name, "targetPrice": r.target_price}
+    return {"id": r.id, "symbol": r.symbol, "name": r.name, "targetPrice": r.target_price,
+            "category": r.category}
 
 
 def list_stocks(list_id: str) -> list[dict]:
@@ -155,13 +165,27 @@ def list_stocks(list_id: str) -> list[dict]:
         return [_out(r) for r in c.execute(q)]
 
 
-def add_stock(list_id: str, symbol: str, name: str, target: float | None) -> dict:
+def list_stock(list_id: str, stock_id: int) -> dict | None:
+    with engine().connect() as c:
+        r = c.execute(select(stocks).where((stocks.c.id == stock_id) & (stocks.c.list_id == list_id))).first()
+    return _out(r) if r else None
+
+
+def add_stock(list_id: str, symbol: str, name: str, target: float | None, category: str | None = None) -> dict:
     with engine().begin() as c:
         pos = c.execute(select(func.coalesce(func.max(stocks.c.position), 0))
                         .where(stocks.c.list_id == list_id)).scalar() + 1
-        new_id = c.execute(insert(stocks).values(list_id=list_id, symbol=symbol, name=name,
-                                                 target_price=target, position=pos)).inserted_primary_key[0]
+        new_id = c.execute(insert(stocks).values(list_id=list_id, symbol=symbol, name=name, target_price=target,
+                                                 position=pos, category=category)).inserted_primary_key[0]
         return _out(c.execute(select(stocks).where(stocks.c.id == new_id)).one())
+
+
+def set_category(list_id: str, stock_id: int, category: str | None) -> dict | None:
+    where = (stocks.c.id == stock_id) & (stocks.c.list_id == list_id)
+    with engine().begin() as c:
+        c.execute(update(stocks).where(where).values(category=category))
+        r = c.execute(select(stocks).where(where)).first()
+        return _out(r) if r else None
 
 
 def update_target(list_id: str, stock_id: int, target: float | None) -> dict | None:

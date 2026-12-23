@@ -71,6 +71,9 @@
   .hit { background: var(--green-bg); color: var(--green); font-weight: 600; }
   .pos { color: var(--green); font-weight: 600; } .neg { color: var(--red); }
   .muted { color: var(--muted); font-size: 13px; }
+  tr.group td { background: var(--hover); color: var(--text); font-weight: 600; padding: 6px 10px; border-top: 2px solid var(--line); }
+  .cat-select { font: inherit; font-size: 13px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 6px;
+    max-width: 190px; background: var(--card); color: var(--text); }
   .banner { padding: 10px 12px; border-radius: 8px; background: var(--red-bg); color: var(--red); display: none; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip { font-size: 13px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; }
@@ -112,7 +115,7 @@
       <h2 id="stocks-h">My stocks <span class="muted" id="stock-count"></span></h2>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>#</th><th>Stock</th><th>Symbol</th><th class="num">Target price (₹)</th><th></th></tr></thead>
+          <thead><tr><th>#</th><th>Stock</th><th>Symbol</th><th>Category</th><th class="num">Target price (₹)</th><th></th></tr></thead>
           <tbody id="stocks"></tbody>
         </table>
       </div>
@@ -197,17 +200,33 @@ function showError(e) { const b = $("error"); b.textContent = e ? e.message || S
 
 // ---------- stock list
 async function loadStocks(highlightId = null) {
-  const list = await api(`${base()}/stocks`);
+  if (!categoryNames.length) categoryNames = await api("/api/categories");
+  const list = (await api(`${base()}/stocks`)).sort((a, b) => catKey(a.category).localeCompare(catKey(b.category)));
   $("stock-count").textContent = `(${list.length})`;
-  $("stocks").innerHTML = list.length ? list.map((s, i) => `
+  let lastCat = null;
+  $("stocks").innerHTML = list.length ? list.map((s, i) => {
+    const cat = s.category || "Other";
+    const group = cat !== lastCat ? `<tr class="group"><td colspan="6">${esc(cat)}</td></tr>` : "";
+    lastCat = cat;
+    return group + `
     <tr class="${s.id === highlightId ? "flash" : ""}">
       <td>${i + 1}</td><td>${esc(s.name)}</td><td><span class="tag">${esc(s.symbol)}</span></td>
+      <td><select class="cat-select" data-cat="${s.id}" aria-label="Category of ${esc(s.name)}">
+        ${categoryNames.map((c) => `<option ${c === cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></td>
       <td class="num"><input class="target-input" type="number" min="0" step="0.05" data-id="${s.id}"
            value="${s.targetPrice ?? ""}" placeholder="optional" aria-label="Target price for ${esc(s.name)}"></td>
       <td><button class="link" data-del="${s.id}" aria-label="Remove ${esc(s.name)}">Remove</button></td>
-    </tr>`).join("") : `<tr><td colspan="5" class="muted">No stocks yet. Use “Add a stock” above.</td></tr>`;
+    </tr>`;
+  }).join("") : `<tr><td colspan="6" class="muted">No stocks yet. Use “Add a stock” above.</td></tr>`;
 }
+let categoryNames = [];
+const catKey = (c) => (!c || c === "Other" ? "~" : c.toLowerCase());
 $("stocks").addEventListener("change", async (e) => {
+  if (e.target.dataset.cat) {
+    try { showError(); await api(`${base()}/stocks/${e.target.dataset.cat}`, { method: "PATCH", body: JSON.stringify({ category: e.target.value }) }); await loadStocks(); await view(today); }
+    catch (err) { showError(err); }
+    return;
+  }
   const id = e.target.dataset.id; if (!id) return;
   const v = e.target.value.trim();
   try { showError(); await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify({ targetPrice: v ? Number(v) : null }) }); await view(today); }
@@ -316,7 +335,14 @@ function renderPreview(p) {
   const head = `<tr><th>Sr.</th><th>Stock</th><th class="num">Current</th><th class="num">Target</th><th class="num">52W Low</th>
     <th class="num">52W High</th><th class="num">Prev 1st day</th><th class="num">Prev 2nd day</th><th class="num">Prev 3rd day</th>
     ${days}<th class="num">% from target</th></tr>`;
+  let lastCat = null;
   const body = p.rows.map((r) => {
+    const cat = r.category || "Other";
+    const group = cat !== lastCat ? `<tr class="group"><td colspan="${10 + p.prevDates.length}">${esc(cat)} <span class="muted">(${p.rows.filter((x) => (x.category || "Other") === cat).length})</span></td></tr>` : "";
+    lastCat = cat;
+    return group + rowHtml(r, p);
+  }).join("");
+  function rowHtml(r, p) {
     if (r.error) return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td colspan="${8 + p.prevDates.length}" class="neg">${esc(r.error)}</td></tr>`;
     const byDate = Object.fromEntries(r.prev.map((x) => [x.date, x.close]));
     const hit = r.pctFromTarget != null && r.pctFromTarget >= 0;
@@ -325,7 +351,7 @@ function renderPreview(p) {
       ${p.prevDates.slice(0, 3).map((d) => `<td class="num">${fmt(byDate[d])}</td>`).join("")}
       ${p.prevDates.map((d) => `<td class="num">${fmt(byDate[d])}</td>`).join("")}
       <td class="num ${r.pctFromTarget == null ? "" : hit ? "pos" : "neg"}">${r.pctFromTarget == null ? "—" : (r.pctFromTarget > 0 ? "+" : "") + r.pctFromTarget.toFixed(2) + "%"}</td></tr>`;
-  }).join("");
+  }
   $("preview").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="9" class="muted">No stocks in this sheet</td></tr>`}</tbody>`;
   const notes = p.rows.filter((r) => r.note);
   $("notes").hidden = !notes.length;

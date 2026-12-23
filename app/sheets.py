@@ -10,7 +10,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from . import data, db, timeutil
+from . import categories, data, db, timeutil
 
 log = logging.getLogger(__name__)
 
@@ -20,12 +20,36 @@ LOOKBACK_DAYS = 400  # enough calendar days for the 52-week range
 
 # ---------------------------------------------------------------- rows
 
+def find_category(symbol: str) -> str | None:
+    """Automatic category from Yahoo's sector/industry; None if it can't be found right now."""
+    try:
+        p = data.profile(symbol)
+    except data.UpstreamError as e:
+        log.warning("%s", e)
+        return None
+    return categories.category_for(p.get("sector"), p.get("industry"))
+
+
+def fill_categories(list_id: str) -> list[dict]:
+    """The list's stocks, with a category worked out and saved for any that has none yet."""
+    stocks = db.list_stocks(list_id)
+    for s in stocks:
+        if not s.get("category"):
+            cat = find_category(s["symbol"])
+            if cat:
+                db.set_category(list_id, s["id"], cat)
+                s["category"] = cat
+    return stocks
+
+
 def build_rows(stocks: list[dict], asof: date) -> list[dict]:
-    """One row per stock with prices as of `asof` (last trading day on or before it)."""
+    """One row per stock, grouped by category, with prices as of `asof` (last trading day on or before it)."""
     rows = []
+    stocks = sorted(stocks, key=lambda s: categories.sort_key(s.get("category")))  # stable: keeps list order inside
     for i, s in enumerate(stocks, start=1):
         row = {
             "sr": i, "name": s["name"], "symbol": s["symbol"], "target": s.get("targetPrice"),
+            "category": s.get("category") or categories.OTHER,
             "current": None, "priceDate": None, "low52": None, "high52": None,
             "prev": [], "pctFromTarget": None, "error": None, "note": None,
         }
@@ -102,7 +126,7 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
         d = dates[n - 1] if n - 1 < len(dates) else None
         label = datetime.fromisoformat(d).strftime("%d-%b-%Y") if d else "—"
         headers.append(f"Day -{n}\n{label}")
-    headers += ["% From Target", "Symbol", "Price Date"]
+    headers += ["% From Target", "Symbol", "Price Date", "Category"]
 
     ws.append(headers)
     for col, _ in enumerate(headers, start=1):
@@ -119,16 +143,16 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
             r["sr"], r["name"], r["current"], r["target"], r["low52"], r["high52"], *prev_cols[:3],
             *prev_cols,
             (r["pctFromTarget"] / 100) if r["pctFromTarget"] is not None else None,
-            r["symbol"], r["priceDate"] or r["error"],
+            r["symbol"], r["priceDate"] or r["error"], r.get("category") or categories.OTHER,
         ]
         ws.append(values)
         rr = ws.max_row
         for col in range(1, len(values) + 1):
             c = ws.cell(row=rr, column=col)
             c.border = BORDER
-            if 3 <= col < len(values) - 2:
+            if 3 <= col < len(values) - 3:
                 c.number_format = NUM
-        pct = ws.cell(row=rr, column=len(values) - 2)
+        pct = ws.cell(row=rr, column=len(values) - 3)
         pct.number_format = "+0.00%;-0.00%;0.00%"
         if r["pctFromTarget"] is not None:
             if r["pctFromTarget"] >= 0:  # current price has reached the target
@@ -137,13 +161,14 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
             else:
                 pct.font = RED_FONT
         if r["error"]:
-            ws.cell(row=rr, column=len(values)).font = RED_FONT
+            ws.cell(row=rr, column=len(values) - 1).font = RED_FONT
 
     widths = {1: 8, 2: 38, 3: 14, 4: 14, 5: 14, 6: 14, 7: 17, 8: 17, 9: 17}
     for col in range(1, len(headers) + 1):
         ws.column_dimensions[get_column_letter(col)].width = widths.get(col, 13)
-    ws.column_dimensions[get_column_letter(len(headers) - 1)].width = 16
-    ws.column_dimensions[get_column_letter(len(headers))].width = 14
+    ws.column_dimensions[get_column_letter(len(headers) - 2)].width = 16
+    ws.column_dimensions[get_column_letter(len(headers) - 1)].width = 14
+    ws.column_dimensions[get_column_letter(len(headers))].width = 26
     for col in range(first_prev_col, first_prev_col + PREV_DAYS):
         ws.cell(row=1, column=col).fill = PatternFill("solid", fgColor="2E75B6")
     ws.freeze_panes = "C2"
@@ -162,6 +187,7 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
         ("Day -1 … Day -30", "Closing prices of the 30 trading days before the price date "
                               "(Previous 1st/2nd/3rd Day = Day -1/-2/-3). Blank = no price from the source that day"),
         ("% From Target", "(Current − Target) ÷ Target. Green = target reached"),
+        ("Category", "Stocks are grouped by category (banks, pharma, IT…) taken from Yahoo Finance's sector/industry"),
         ("Source", "Yahoo Finance (may be delayed). For information only — not investment advice."),
     ]:
         info.append([k, v])
@@ -182,7 +208,7 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
 
 def generate(list_id: str, asof: date, rebuilt: bool = False) -> dict:
     """Build the sheet for one list and date, save it, and return it."""
-    rows = build_rows(db.list_stocks(list_id), asof)
+    rows = build_rows(fill_categories(list_id), asof)
     payload = {
         "date": asof.isoformat(),
         "generatedAt": timeutil.now_ist().isoformat(timespec="seconds"),
@@ -200,6 +226,8 @@ def get(list_id: str, asof: date) -> dict:
     Today's sheet is rebuilt when the list has changed since it was saved. Past sheets are kept as they were.
     """
     saved = db.get_snapshot(list_id, asof.isoformat())
+    if saved is not None and asof == timeutil.today_ist():
+        fill_categories(list_id)  # stocks added before categories existed get theirs now
     if saved is not None and not is_stale(list_id, asof, saved):
         return saved
     return generate(list_id, asof, rebuilt=asof < timeutil.today_ist())
@@ -208,8 +236,9 @@ def get(list_id: str, asof: date) -> dict:
 def is_stale(list_id: str, asof: date, saved: dict) -> bool:
     if asof != timeutil.today_ist():
         return False
-    now = [(s["symbol"], s.get("targetPrice")) for s in db.list_stocks(list_id)]
-    return now != [(r["symbol"], r["target"]) for r in saved["rows"]]
+    ordered = sorted(db.list_stocks(list_id), key=lambda s: categories.sort_key(s.get("category")))
+    now = [(s["symbol"], s.get("targetPrice"), s.get("category") or categories.OTHER) for s in ordered]
+    return now != [(r["symbol"], r["target"], r.get("category") or categories.OTHER) for r in saved["rows"]]
 
 
 def list_saved(list_id: str) -> list[dict]:

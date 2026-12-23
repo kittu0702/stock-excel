@@ -23,6 +23,10 @@ class PriceProvider:
         """Daily candles [{date: 'YYYY-MM-DD', high, low, close}] for start..end inclusive, oldest first."""
         raise NotImplementedError
 
+    def profile(self, symbol: str) -> dict:
+        """{sector, industry} (either may be None) for a symbol."""
+        return {"sector": None, "industry": None}
+
 
 def _num(v) -> float | None:
     try:
@@ -79,6 +83,18 @@ class YFinanceProvider(PriceProvider):
         return out
 
 
+    def profile(self, symbol: str) -> dict:
+        import yfinance as yf
+
+        try:
+            info = yf.Ticker(symbol).get_info() or {}
+        except Exception as e:
+            if "not found" in str(e).lower() or "404" in str(e):
+                return {"sector": None, "industry": None}
+            raise UpstreamError(f"Company details failed for {symbol}: {e}") from e
+        return {"sector": info.get("sector"), "industry": info.get("industry")}
+
+
 class TTLCache:
     def __init__(self):
         self._d: dict = {}
@@ -119,6 +135,18 @@ def search(q: str) -> list[dict]:
     if hit is None:
         hit = _provider.search(q)
         cache.set(key, hit, 3600)
+    return hit
+
+
+def profile(symbol: str) -> dict:
+    """Sector and industry of a stock (cached a day). A BSE listing with no details borrows the NSE one's."""
+    key = ("profile", symbol)
+    hit = cache.get(key)
+    if hit is None:
+        hit = _provider.profile(symbol)
+        if not (hit.get("sector") or hit.get("industry")) and symbol.endswith(".BO"):
+            hit = _provider.profile(symbol[:-3] + ".NS")
+        cache.set(key, hit, 86400)
     return hit
 
 

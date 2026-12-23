@@ -30,6 +30,19 @@ class FakeProvider(data.PriceProvider):
             raise data.UpstreamError("down")
         return [{"symbol": "INFY.NS", "name": "Infosys Limited", "exchange": "NSE"}]
 
+    PROFILES = {
+        "INFY.NS": ("Technology", "Information Technology Services"),
+        "HDFCBANK.NS": ("Financial Services", "Banks - Regional"),
+        "SUNPHARMA.NS": ("Healthcare", "Drug Manufacturers - Specialty & Generic"),
+        "SBIN.NS": ("Financial Services", "Banks - Regional"),  # the .BO twin has no details of its own
+    }
+
+    def profile(self, symbol):
+        if self.fail:
+            raise data.UpstreamError("down")
+        sector, industry = self.PROFILES.get(symbol, (None, None))
+        return {"sector": sector, "industry": industry}
+
     def history(self, symbol, start, end):
         self.calls += 1
         if self.fail:
@@ -128,11 +141,14 @@ def test_workbook_layout(env):
     head = [c.value for c in ws[1]]
     assert head[:9] == sheets.HEADERS
     assert head[9].startswith("Day -1\n") and head[38].startswith("Day -30\n")
-    assert head[39:] == ["% From Target", "Symbol", "Price Date"]
+    assert head[39:] == ["% From Target", "Symbol", "Price Date", "Category"]
     assert ws.max_row == 4
-    assert ws["B2"].value == "Reliance Industries Limited" and ws["A4"].value == 3
+    # grouped by category: Hospitals & Healthcare, IT & Software, Oil & Gas
+    assert [ws.cell(row=r, column=43).value for r in (2, 3, 4)] == ["Hospitals & Healthcare", "IT & Software", "Oil & Gas"]
+    assert ws["B2"].value == "Apollo Hospitals Enterprise Limited" and ws["A4"].value == 3
+    assert ws["B4"].value == "Reliance Industries Limited"
     assert ws["G2"].value == ws["J2"].value  # previous 1st day == Day -1
-    assert ws["C2"].fill.fgColor.rgb.endswith("C6EFCE")
+    assert ws["C4"].fill.fgColor.rgb.endswith("C6EFCE")  # Reliance has the target set
     assert ws.freeze_panes == "C2"
     assert wb["Info"]["B1"].value == "2026-12-04"
 
@@ -242,14 +258,58 @@ def test_todays_sheet_follows_changes_to_the_list(client, lid):
     added = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "targetPrice": 1800}).json()
 
     rows = client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"]
-    assert [r["symbol"] for r in rows] == ["RELIANCE.NS", "TCS.NS", "APOLLOHOSP.NS", "INFY.NS"]
-    assert rows[-1]["prev"] and rows[-1]["target"] == 1800
+    # grouped by category: Hospitals, then IT (TCS, INFY), then Oil & Gas
+    assert [r["symbol"] for r in rows] == ["APOLLOHOSP.NS", "TCS.NS", "INFY.NS", "RELIANCE.NS"]
+    assert rows[2]["prev"] and rows[2]["target"] == 1800 and rows[2]["category"] == "IT & Software"
 
     client.patch(f"/api/lists/{lid}/stocks/{added['id']}", json={"targetPrice": 1900})
-    assert client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"][-1]["target"] == 1900
+    assert client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"][2]["target"] == 1900
 
     client.delete(f"/api/lists/{lid}/stocks/{added['id']}")
     assert len(client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"]) == 3
+
+
+def test_category_mapping():
+    from app.categories import category_for
+    assert category_for("Financial Services", "Banks - Regional") == "Banks"
+    assert category_for("Financial Services", "Insurance - Life") == "Finance & Insurance"
+    assert category_for("Healthcare", "Drug Manufacturers - Specialty & Generic") == "Pharma"
+    assert category_for("Healthcare", "Medical Care Facilities") == "Hospitals & Healthcare"
+    assert category_for("Technology", "Information Technology Services") == "IT & Software"
+    assert category_for("Basic Materials", "Steel") == "Metals & Mining"
+    assert category_for("Consumer Defensive", "Tobacco") == "FMCG"
+    assert category_for("Technology", "Something New") == "IT & Software"  # unknown industry falls back to the sector
+    assert category_for("Mystery", "Unheard Of") == "Other"
+    assert category_for(None, None) is None
+
+
+def test_new_stock_gets_category_and_user_can_change_it(client, lid):
+    s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "HDFCBANK.NS"}).json()
+    assert s["category"] == "Banks"
+    assert "Banks" in client.get("/api/categories").json()
+    r = client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"category": "Pharma"}).json()
+    assert r["category"] == "Pharma" and r["targetPrice"] is None  # category change leaves the target alone
+    r = client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"targetPrice": 5}).json()
+    assert r["category"] == "Pharma" and r["targetPrice"] == 5  # and a target change leaves the category
+    assert client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"category": "Nonsense"}).status_code == 422
+    rows = client.get(f"/api/lists/{lid}/sheets/2026-12-04").json()["rows"]
+    assert [r["category"] for r in rows] == ["Hospitals & Healthcare", "IT & Software", "Oil & Gas", "Pharma"]
+    assert next(r for r in rows if r["symbol"] == "HDFCBANK.NS")["category"] == "Pharma"
+
+
+def test_stocks_without_category_get_one_when_the_sheet_is_made(client, lid, env):
+    env.fail = True  # Yahoo's company details are down while the stock is added
+    s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "SUNPHARMA.NS", "name": "Sun Pharma"}).json()
+    assert s["category"] is None
+    env.fail = False
+    rows = client.post(f"/api/lists/{lid}/sheets/refresh").json()["rows"]
+    assert next(r for r in rows if r["symbol"] == "SUNPHARMA.NS")["category"] == "Pharma"
+    assert client.get(f"/api/lists/{lid}/stocks").json()[-1]["category"] == "Pharma"  # saved for next time
+
+
+def test_bse_stock_takes_category_from_its_nse_twin(client, lid):
+    s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "SBIN.BO", "name": "SBI"}).json()
+    assert s["category"] == "Banks"
 
 
 def test_saved_past_sheet_is_not_rewritten(client, lid):
