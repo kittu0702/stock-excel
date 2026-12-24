@@ -71,6 +71,13 @@
   .hit { background: var(--green-bg); color: var(--green); font-weight: 600; }
   .pos { color: var(--green); font-weight: 600; } .neg { color: var(--red); }
   .muted { color: var(--muted); font-size: 13px; }
+  .catbar { display: flex; flex-wrap: wrap; gap: 8px; }
+  .cat-btn { padding: 6px 14px; border-radius: 999px; background: var(--hover); border: 1px solid var(--line); font-size: 14px; }
+  .cat-btn:hover { border-color: var(--accent); }
+  .cat-btn .count { margin-left: 4px; font-size: 12px; color: var(--muted); }
+  .cat-btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  .cat-btn.active .count { color: inherit; opacity: .8; }
+  .cat-btn.new { border-style: dashed; background: transparent; color: var(--accent); }
   tr.group td { background: var(--hover); color: var(--text); font-weight: 600; padding: 6px 10px; border-top: 2px solid var(--line); }
   .cat-select { font: inherit; font-size: 13px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 6px;
     max-width: 190px; background: var(--card); color: var(--text); }
@@ -108,6 +115,12 @@
       <button class="primary addbtn" id="addbtn" disabled>+ Add stock</button>
     </div>
     <p class="addmsg" id="addmsg" aria-live="polite"></p>
+  </section>
+
+  <section class="card" aria-labelledby="cat-h">
+    <h2 id="cat-h">Categories</h2>
+    <div class="catbar" id="cats" aria-label="Show stocks by category"></div>
+    <p class="muted" id="catinfo" style="margin:10px 0 0"></p>
   </section>
 
   <div class="split">
@@ -199,28 +212,77 @@ async function api(path, opts = {}) {
 function showError(e) { const b = $("error"); b.textContent = e ? e.message || String(e) : ""; b.style.display = e ? "block" : "none"; }
 
 // ---------- stock list
+let categoryNames = [], allStocks = [], pickedCat = "All", lastPayload = null;
+const OTHER = "Other";
+const catOf = (x) => x.category || OTHER;
+const shown = (rows) => (pickedCat === "All" ? rows : rows.filter((x) => catOf(x) === pickedCat));
+const catRank = (c) => { const i = categoryNames.indexOf(c); return i < 0 ? categoryNames.length : i; };
+
 async function loadStocks(highlightId = null) {
-  if (!categoryNames.length) categoryNames = await api("/api/categories");
-  const list = (await api(`${base()}/stocks`)).sort((a, b) => catKey(a.category).localeCompare(catKey(b.category)));
-  $("stock-count").textContent = `(${list.length})`;
+  [categoryNames, allStocks] = await Promise.all([api(`${base()}/categories`), api(`${base()}/stocks`)]);
+  allStocks.sort((a, b) => catRank(a.category || "") - catRank(b.category || ""));  // stable: keeps list order inside a category
+  if (pickedCat !== "All" && pickedCat !== OTHER && !categoryNames.includes(pickedCat)) pickedCat = "All";
+  renderCats(); renderStocks(highlightId);
+  if (lastPayload) renderPreview(lastPayload);  // keep the preview on the same category as the buttons
+}
+
+function renderCats() {
+  const count = (name) => (name === "All" ? allStocks.length : allStocks.filter((s) => catOf(s) === name).length);
+  const btn = (name) => `<button class="cat-btn ${pickedCat === name ? "active" : ""}" data-cat-btn="${esc(name)}" aria-pressed="${pickedCat === name}">${esc(name)} <span class="count">${count(name)}</span></button>`;
+  $("cats").innerHTML = btn("All") + categoryNames.map(btn).join("")
+    + (count(OTHER) || pickedCat === OTHER ? btn(OTHER) : "")
+    + `<button class="cat-btn new" id="newcat">+ New category</button>`;
+  const real = pickedCat !== "All" && pickedCat !== OTHER;
+  const n = count(pickedCat);
+  $("catinfo").innerHTML = pickedCat === "All"
+    ? `Showing all ${n} stocks. Pick a category to see only its stocks.`
+    : `Showing <b>${esc(pickedCat)}</b> · ${n} stock${n === 1 ? "" : "s"}. A stock you add above goes into ${esc(pickedCat)}.`
+      + (real ? ` <button class="link" data-delcat="${esc(pickedCat)}">Delete this category</button>` : "");
+  const label = pickedCat === "All" ? "" : ` (${pickedCat})`;
+  $("dl-today").textContent = `Download today's Excel${label}`;
+  $("dl-date").textContent = `Download Excel${label}`;
+}
+
+function renderStocks(highlightId = null) {
+  const list = shown(allStocks);
+  $("stock-count").textContent = `(${list.length}${pickedCat === "All" ? "" : " of " + allStocks.length})`;
+  $("stocks-h").firstChild.textContent = pickedCat === "All" ? "My stocks " : `${pickedCat} `;
   let lastCat = null;
   $("stocks").innerHTML = list.length ? list.map((s, i) => {
-    const cat = s.category || "Other";
-    const group = cat !== lastCat ? `<tr class="group"><td colspan="6">${esc(cat)}</td></tr>` : "";
+    const cat = catOf(s);
+    const group = pickedCat === "All" && cat !== lastCat ? `<tr class="group"><td colspan="6">${esc(cat)}</td></tr>` : "";
     lastCat = cat;
     return group + `
     <tr class="${s.id === highlightId ? "flash" : ""}">
       <td>${i + 1}</td><td>${esc(s.name)}</td><td><span class="tag">${esc(s.symbol)}</span></td>
       <td><select class="cat-select" data-cat="${s.id}" aria-label="Category of ${esc(s.name)}">
-        ${categoryNames.map((c) => `<option ${c === cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></td>
+        ${[...categoryNames, OTHER].map((c) => `<option ${c === cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></td>
       <td class="num"><input class="target-input" type="number" min="0" step="0.05" data-id="${s.id}"
            value="${s.targetPrice ?? ""}" placeholder="optional" aria-label="Target price for ${esc(s.name)}"></td>
       <td><button class="link" data-del="${s.id}" aria-label="Remove ${esc(s.name)}">Remove</button></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="6" class="muted">No stocks yet. Use “Add a stock” above.</td></tr>`;
+  }).join("") : `<tr><td colspan="6" class="muted">${pickedCat === "All" ? "No stocks yet. Use “Add a stock” above." : `No stocks in ${esc(pickedCat)} yet. Use “Add a stock” above to put one here.`}</td></tr>`;
 }
-let categoryNames = [];
-const catKey = (c) => (!c || c === "Other" ? "~" : c.toLowerCase());
+
+$("cats").addEventListener("click", async (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.id === "newcat") {
+    const name = prompt("Name of the new category (for example Banks, Pharma, My long-term picks):");
+    if (!name || !name.trim()) return;
+    try { showError(); const c = await api(`${base()}/categories`, { method: "POST", body: JSON.stringify({ name }) }); pickedCat = c.name; await loadStocks(); }
+    catch (err) { showError(err); }
+    return;
+  }
+  if (b.dataset.catBtn !== undefined) { pickedCat = b.dataset.catBtn; renderCats(); renderStocks(); if (lastPayload) renderPreview(lastPayload); }
+});
+$("catinfo").addEventListener("click", async (e) => {
+  const name = e.target.dataset.delcat; if (!name) return;
+  const n = allStocks.filter((s) => catOf(s) === name).length;
+  if (!confirm(`Delete the category “${name}”?${n ? ` Its ${n} stock${n === 1 ? "" : "s"} stay in your list, under Other.` : ""}`)) return;
+  try { showError(); await api(`${base()}/categories/${encodeURIComponent(name)}`, { method: "DELETE" }); pickedCat = "All"; await loadStocks(); await view(today); }
+  catch (err) { showError(err); }
+});
+
 $("stocks").addEventListener("change", async (e) => {
   if (e.target.dataset.cat) {
     try { showError(); await api(`${base()}/stocks/${e.target.dataset.cat}`, { method: "PATCH", body: JSON.stringify({ category: e.target.value }) }); await loadStocks(); await view(today); }
@@ -297,10 +359,11 @@ async function submitAdd() {
   try {
     showError();
     const s = await api(`${base()}/stocks`, { method: "POST",
-      body: JSON.stringify({ symbol: r.symbol, name: r.name, targetPrice: t ? Number(t) : null }) });
+      body: JSON.stringify({ symbol: r.symbol, name: r.name, targetPrice: t ? Number(t) : null,
+        category: pickedCat === "All" ? null : pickedCat }) });  // a category button picked = add into it; All = automatic
     selected = null; $("q").value = ""; $("newtarget").value = "";
     await loadStocks(s.id);
-    addMsg(`✓ Added ${r.name}. Its prices are in the preview below and in today's Excel.`, "ok");
+    addMsg(`✓ Added ${r.name} to ${catOf(s)}. Its prices are in the preview below and in today's Excel.`, "ok");
     $("q").focus();
     view(today).catch(showError);
   } catch (err) {
@@ -328,9 +391,11 @@ async function loadSaved() {
 }
 $("saved").addEventListener("click", (e) => { const d = e.target.dataset.date; if (d) { $("pick").value = d; view(d); } });
 
-function renderPreview(p) {
+function renderPreview(full) {
+  lastPayload = full;
+  const p = { ...full, rows: shown(full.rows) };  // only the picked category's stocks (all for "All")
   current = p.date;
-  $("prev-sub").textContent = `· ${p.date}${p.rebuilt ? " (rebuilt from history)" : ""}`;
+  $("prev-sub").textContent = `· ${p.date}${p.rebuilt ? " (rebuilt from history)" : ""}${pickedCat === "All" ? "" : " · " + pickedCat}`;
   const days = p.prevDates.map((d, i) => `<th class="num">Day -${i + 1}<br>${new Date(d).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</th>`).join("");
   const head = `<tr><th>Sr.</th><th>Stock</th><th class="num">Current</th><th class="num">Target</th><th class="num">52W Low</th>
     <th class="num">52W High</th><th class="num">Prev 1st day</th><th class="num">Prev 2nd day</th><th class="num">Prev 3rd day</th>
@@ -338,7 +403,7 @@ function renderPreview(p) {
   let lastCat = null;
   const body = p.rows.map((r) => {
     const cat = r.category || "Other";
-    const group = cat !== lastCat ? `<tr class="group"><td colspan="${10 + p.prevDates.length}">${esc(cat)} <span class="muted">(${p.rows.filter((x) => (x.category || "Other") === cat).length})</span></td></tr>` : "";
+    const group = pickedCat === "All" && cat !== lastCat ? `<tr class="group"><td colspan="${10 + p.prevDates.length}">${esc(cat)} <span class="muted">(${p.rows.filter((x) => (x.category || "Other") === cat).length})</span></td></tr>` : "";
     lastCat = cat;
     return group + rowHtml(r, p);
   }).join("");
@@ -366,7 +431,10 @@ async function view(d) {
   $("preview").innerHTML = `<tbody><tr><td class="muted">Loading ${esc(d)}… (a date that was never saved is rebuilt from price history, which takes a few seconds)</td></tr></tbody>`;
   renderPreview(await api(`${base()}/sheets/${d}`)); await loadSaved();
 }
-function download(d) { window.location.href = `${base()}/sheets/${d}/download`; setTimeout(loadSaved, 6000); }
+function download(d) {  // with a category button picked, the Excel holds only that category
+  window.location.href = `${base()}/sheets/${d}/download${pickedCat === "All" ? "" : "?category=" + encodeURIComponent(pickedCat)}`;
+  setTimeout(loadSaved, 6000);
+}
 
 $("refresh").addEventListener("click", (e) => busy(e.target, async () => { renderPreview(await api(`${base()}/sheets/refresh`, { method: "POST" })); await loadSaved(); }));
 $("copy").addEventListener("click", async (e) => {

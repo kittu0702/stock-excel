@@ -3,14 +3,6 @@ from __future__ import annotations
 
 OTHER = "Other"
 
-# Shown in the category drop-down; "Other" is always last.
-CATEGORIES = [
-    "Banks", "Finance & Insurance", "Pharma", "Hospitals & Healthcare", "IT & Software", "Oil & Gas",
-    "Power & Utilities", "Auto", "FMCG", "Metals & Mining", "Infrastructure & Capital Goods", "Cement",
-    "Chemicals", "Telecom", "Real Estate", "Textiles & Apparel", "Travel & Leisure", "Retail", "Media",
-    "Consumer Goods", OTHER,
-]
-
 # First match wins, checked against the lower-case industry. Order matters (Banks before general finance).
 _INDUSTRY = [
     (("banks",), "Banks"),
@@ -64,9 +56,3 @@ def category_for(sector: str | None, industry: str | None) -> str | None:
     if sec in _SECTOR:
         return _SECTOR[sec]
     return OTHER if ind or sec else None
-
-
-def sort_key(category: str | None) -> tuple[int, str]:
-    """Order for grouping: known categories A-Z, 'Other' and unknown last."""
-    c = category or OTHER
-    return (1, "") if c == OTHER else (0, c.lower())

@@ -21,7 +21,6 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import categories as categories_mod
 from . import data, db, sheets, timeutil
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -42,10 +41,15 @@ class NewStock(BaseModel):
     symbol: str = Field(min_length=1, max_length=40)
     name: str | None = Field(default=None, max_length=200)
     targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+    category: str | None = Field(default=None, max_length=60)
+
+
+class NewCategory(BaseModel):
+    name: str = Field(max_length=60)
 
 
 class StockUpdate(BaseModel):
-    """Only the fields that are sent change; category null/empty goes back to automatic."""
+    """Only the fields that are sent change; category null/empty/'Other' means no category."""
     targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
     category: str | None = Field(default=None, max_length=60)
 
@@ -145,12 +149,40 @@ def add_stock(list_id: str, body: NewStock):
         except data.UpstreamError:
             match = None
         name = match["name"] if match else symbol
-    return db.add_stock(list_id, symbol, name, body.targetPrice, sheets.find_category(symbol))
+    # A category picked on the page wins; otherwise Yahoo's sector/industry decides.
+    category = (resolve_category(list_id, body.category) or "") if body.category else sheets.find_category(symbol)
+    return db.add_stock(list_id, symbol, name, body.targetPrice, category)
 
 
-@app.get("/api/categories")
-def categories():
-    return categories_mod.CATEGORIES
+def resolve_category(list_id: str, value: str | None) -> str | None:
+    """The list's own spelling of a category name; None for 'Other' or empty; 422 if the list has no such category."""
+    value = " ".join((value or "").split())
+    if not value or value.lower() == db.OTHER.lower():
+        return None
+    for name in db.list_category_names(list_id):
+        if name.lower() == value.lower():
+            return name
+    raise HTTPException(422, f"There is no category called {value}")
+
+
+@app.get("/api/lists/{list_id}/categories")
+def list_categories(list_id: str):
+    return db.list_category_names(need_list(list_id))
+
+
+@app.post("/api/lists/{list_id}/categories", status_code=201)
+def add_category(list_id: str, body: NewCategory):
+    try:
+        return {"name": db.add_category(need_list(list_id), body.name)}
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.delete("/api/lists/{list_id}/categories/{name}", status_code=204)
+def delete_category(list_id: str, name: str):
+    """Deletes the category only; its stocks stay in the list, under Other."""
+    if not db.delete_category(need_list(list_id), name):
+        raise HTTPException(404, "Category not found")
 
 
 @app.patch("/api/lists/{list_id}/stocks/{stock_id}")
@@ -158,10 +190,7 @@ def update_stock(list_id: str, stock_id: int, body: StockUpdate):
     list_id = need_list(list_id)
     s = None
     if "category" in body.model_fields_set:
-        cat = (body.category or "").strip() or None
-        if cat is not None and cat not in categories_mod.CATEGORIES:
-            raise HTTPException(422, "Unknown category")
-        s = db.set_category(list_id, stock_id, cat)
+        s = db.set_category(list_id, stock_id, resolve_category(list_id, body.category))
     if "targetPrice" in body.model_fields_set or s is None:
         s = db.update_target(list_id, stock_id, body.targetPrice) if "targetPrice" in body.model_fields_set \
             else db.list_stock(list_id, stock_id)
@@ -200,12 +229,18 @@ def get_sheet(list_id: str, day: str, request: Request):
 
 
 @app.get("/api/lists/{list_id}/sheets/{day}/download")
-def download_sheet(list_id: str, day: str, request: Request):
+def download_sheet(list_id: str, day: str, request: Request, category: str | None = None):
+    """The Excel file; with ?category=Name only that category's stocks (?category=Other for uncategorised)."""
     payload = get_sheet(list_id, day, request)
+    suffix = ""
+    if category:
+        wanted = resolve_category(list_id, category) or db.OTHER
+        payload = sheets.only_category(payload, wanted)
+        suffix = "_" + re.sub(r"[^A-Za-z0-9]+", "-", wanted).strip("-")
     return Response(
         sheets.workbook_bytes(payload),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="stocks_{payload["date"]}.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="stocks_{payload["date"]}{suffix}.xlsx"'},
     )
 
 

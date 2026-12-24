@@ -143,12 +143,12 @@ def test_workbook_layout(env):
     assert head[9].startswith("Day -1\n") and head[38].startswith("Day -30\n")
     assert head[39:] == ["% From Target", "Symbol", "Price Date", "Category"]
     assert ws.max_row == 4
-    # grouped by category: Hospitals & Healthcare, IT & Software, Oil & Gas
-    assert [ws.cell(row=r, column=43).value for r in (2, 3, 4)] == ["Hospitals & Healthcare", "IT & Software", "Oil & Gas"]
-    assert ws["B2"].value == "Apollo Hospitals Enterprise Limited" and ws["A4"].value == 3
-    assert ws["B4"].value == "Reliance Industries Limited"
+    # grouped by the list's categories, in the order they were made (the Book1 order for the three seed stocks)
+    assert [ws.cell(row=r, column=43).value for r in (2, 3, 4)] == ["Oil & Gas", "IT & Software", "Hospitals & Healthcare"]
+    assert ws["B2"].value == "Reliance Industries Limited" and ws["A4"].value == 3
+    assert ws["B4"].value == "Apollo Hospitals Enterprise Limited"
     assert ws["G2"].value == ws["J2"].value  # previous 1st day == Day -1
-    assert ws["C4"].fill.fgColor.rgb.endswith("C6EFCE")  # Reliance has the target set
+    assert ws["C2"].fill.fgColor.rgb.endswith("C6EFCE")  # Reliance has the target set
     assert ws.freeze_panes == "C2"
     assert wb["Info"]["B1"].value == "2026-12-04"
 
@@ -258,8 +258,8 @@ def test_todays_sheet_follows_changes_to_the_list(client, lid):
     added = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "targetPrice": 1800}).json()
 
     rows = client.get(f"/api/lists/{lid}/sheets/{today}").json()["rows"]
-    # grouped by category: Hospitals, then IT (TCS, INFY), then Oil & Gas
-    assert [r["symbol"] for r in rows] == ["APOLLOHOSP.NS", "TCS.NS", "INFY.NS", "RELIANCE.NS"]
+    # grouped by category in the list's order: Oil & Gas, IT (TCS, INFY), Hospitals
+    assert [r["symbol"] for r in rows] == ["RELIANCE.NS", "TCS.NS", "INFY.NS", "APOLLOHOSP.NS"]
     assert rows[2]["prev"] and rows[2]["target"] == 1800 and rows[2]["category"] == "IT & Software"
 
     client.patch(f"/api/lists/{lid}/stocks/{added['id']}", json={"targetPrice": 1900})
@@ -286,15 +286,71 @@ def test_category_mapping():
 def test_new_stock_gets_category_and_user_can_change_it(client, lid):
     s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "HDFCBANK.NS"}).json()
     assert s["category"] == "Banks"
-    assert "Banks" in client.get("/api/categories").json()
-    r = client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"category": "Pharma"}).json()
+    # the list's categories: the seed stocks' ones, then Banks (made when HDFC was added)
+    assert client.get(f"/api/lists/{lid}/categories").json() == ["Oil & Gas", "IT & Software", "Hospitals & Healthcare", "Banks"]
+    client.post(f"/api/lists/{lid}/categories", json={"name": "Pharma"})
+    r = client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"category": "pharma"}).json()  # any capitalisation
     assert r["category"] == "Pharma" and r["targetPrice"] is None  # category change leaves the target alone
     r = client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"targetPrice": 5}).json()
     assert r["category"] == "Pharma" and r["targetPrice"] == 5  # and a target change leaves the category
     assert client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"category": "Nonsense"}).status_code == 422
     rows = client.get(f"/api/lists/{lid}/sheets/2026-12-04").json()["rows"]
-    assert [r["category"] for r in rows] == ["Hospitals & Healthcare", "IT & Software", "Oil & Gas", "Pharma"]
+    # sheet follows the list's category order (Banks is now empty and has no rows)
+    assert [r["category"] for r in rows] == ["Oil & Gas", "IT & Software", "Hospitals & Healthcare", "Pharma"]
     assert next(r for r in rows if r["symbol"] == "HDFCBANK.NS")["category"] == "Pharma"
+
+
+def test_add_and_delete_categories(client, lid):
+    base = f"/api/lists/{lid}/categories"
+    assert client.post(base, json={"name": "  My   long-term picks "}).json() == {"name": "My long-term picks"}
+    assert client.post(base, json={"name": "my LONG-term picks"}).status_code == 422  # same name, other capitals
+    assert client.post(base, json={"name": "other"}).status_code == 422  # Other always exists
+    assert client.post(base, json={"name": "a/b"}).status_code == 422
+    assert client.post(base, json={"name": "   "}).status_code == 422
+    other = client.post("/api/lists").json()["id"]  # categories belong to one list
+    assert "My long-term picks" not in client.get(f"/api/lists/{other}/categories").json()
+
+    # put a stock in it, then delete the category: the stock stays, under Other
+    tcs = next(s for s in client.get(f"/api/lists/{lid}/stocks").json() if s["symbol"] == "TCS.NS")
+    client.patch(f"/api/lists/{lid}/stocks/{tcs['id']}", json={"category": "My long-term picks"})
+    assert client.delete(f"{base}/My%20long-term%20picks").status_code == 204
+    assert client.delete(f"{base}/My%20long-term%20picks").status_code == 404
+    stocks = client.get(f"/api/lists/{lid}/stocks").json()
+    assert next(s for s in stocks if s["symbol"] == "TCS.NS")["category"] in ("", None)
+    rows = client.post(f"/api/lists/{lid}/sheets/refresh").json()["rows"]
+    assert next(r for r in rows if r["symbol"] == "TCS.NS")["category"] == "Other"
+    # and it stays there: Yahoo doesn't put it back into IT on the next sheet
+    rows = client.post(f"/api/lists/{lid}/sheets/refresh").json()["rows"]
+    assert next(r for r in rows if r["symbol"] == "TCS.NS")["category"] == "Other"
+    assert "IT & Software" not in [r["category"] for r in rows]
+
+
+def test_add_stock_straight_into_a_category(client, lid):
+    client.post(f"/api/lists/{lid}/categories", json={"name": "Watchlist"})
+    s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "category": "watchlist"}).json()
+    assert s["category"] == "Watchlist"  # not IT & Software, which Yahoo would have picked
+    assert client.post(f"/api/lists/{lid}/stocks", json={"symbol": "SBIN.NS", "category": "Nope"}).status_code == 422
+    o = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "HDFCBANK.NS", "category": "Other"}).json()
+    assert o["category"] == ""  # a choice, so the sheet doesn't move it to Banks
+    rows = client.post(f"/api/lists/{lid}/sheets/refresh").json()["rows"]
+    assert next(r for r in rows if r["symbol"] == "HDFCBANK.NS")["category"] == "Other"
+    assert rows[-1]["category"] == "Other"  # Other comes last
+
+
+def test_excel_download_for_one_category(client, lid):
+    client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS"})  # IT & Software, next to TCS
+    day = "2026-12-04"
+    all_rows = xlsx(client.get(f"/api/lists/{lid}/sheets/{day}/download").content)["Stocks"]
+    assert all_rows.max_row == 5
+    r = client.get(f"/api/lists/{lid}/sheets/{day}/download?category=it%20%26%20software")
+    assert r.status_code == 200 and "IT-Software" in r.headers["content-disposition"]
+    ws = xlsx(r.content)["Stocks"]
+    assert ws.max_row == 3  # header + TCS + INFY
+    assert [ws.cell(row=i, column=1).value for i in (2, 3)] == [1, 2]  # renumbered
+    assert {ws.cell(row=i, column=43).value for i in (2, 3)} == {"IT & Software"}
+    assert client.get(f"/api/lists/{lid}/sheets/{day}/download?category=Nope").status_code == 422
+    empty = xlsx(client.get(f"/api/lists/{lid}/sheets/{day}/download?category=Other").content)["Stocks"]
+    assert empty.max_row == 1  # nothing uncategorised: just the header
 
 
 def test_stocks_without_category_get_one_when_the_sheet_is_made(client, lid, env):

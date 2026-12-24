@@ -21,31 +21,41 @@ LOOKBACK_DAYS = 400  # enough calendar days for the 52-week range
 # ---------------------------------------------------------------- rows
 
 def find_category(symbol: str) -> str | None:
-    """Automatic category from Yahoo's sector/industry; None if it can't be found right now."""
+    """Automatic category from Yahoo's sector/industry; '' when Yahoo has nothing (that is Other, decided);
+    None if it can't be looked up right now (try again later)."""
     try:
         p = data.profile(symbol)
     except data.UpstreamError as e:
         log.warning("%s", e)
         return None
-    return categories.category_for(p.get("sector"), p.get("industry"))
+    cat = categories.category_for(p.get("sector"), p.get("industry"))
+    return "" if cat in (None, categories.OTHER) else cat
 
 
 def fill_categories(list_id: str) -> list[dict]:
     """The list's stocks, with a category worked out and saved for any that has none yet."""
     stocks = db.list_stocks(list_id)
     for s in stocks:
-        if not s.get("category"):
+        if s.get("category") is None:  # '' means the user (or Yahoo) put it in Other: leave it
             cat = find_category(s["symbol"])
-            if cat:
-                db.set_category(list_id, s["id"], cat)
+            if cat is not None:
+                db.set_category(list_id, s["id"], cat or None)
                 s["category"] = cat
     return stocks
 
 
-def build_rows(stocks: list[dict], asof: date) -> list[dict]:
-    """One row per stock, grouped by category, with prices as of `asof` (last trading day on or before it)."""
+def category_rank(order: list[str] | None, stocks: list[dict]):
+    """Sort key putting stocks in the list's category order, with 'Other' (no category) last."""
+    names = order if order is not None else sorted({s["category"] for s in stocks if s.get("category")}, key=str.lower)
+    idx = {n.lower(): i for i, n in enumerate(names)}
+    return lambda s: idx.get((s.get("category") or "").lower(), len(idx))
+
+
+def build_rows(stocks: list[dict], asof: date, order: list[str] | None = None) -> list[dict]:
+    """One row per stock, grouped by category (in the list's category order), with prices as of `asof`
+    (last trading day on or before it)."""
     rows = []
-    stocks = sorted(stocks, key=lambda s: categories.sort_key(s.get("category")))  # stable: keeps list order inside
+    stocks = sorted(stocks, key=category_rank(order, stocks))  # stable: keeps list order inside a category
     for i, s in enumerate(stocks, start=1):
         row = {
             "sr": i, "name": s["name"], "symbol": s["symbol"], "target": s.get("targetPrice"),
@@ -208,7 +218,8 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
 
 def generate(list_id: str, asof: date, rebuilt: bool = False) -> dict:
     """Build the sheet for one list and date, save it, and return it."""
-    rows = build_rows(fill_categories(list_id), asof)
+    stocks = fill_categories(list_id)
+    rows = build_rows(stocks, asof, db.list_category_names(list_id))
     payload = {
         "date": asof.isoformat(),
         "generatedAt": timeutil.now_ist().isoformat(timespec="seconds"),
@@ -236,9 +247,17 @@ def get(list_id: str, asof: date) -> dict:
 def is_stale(list_id: str, asof: date, saved: dict) -> bool:
     if asof != timeutil.today_ist():
         return False
-    ordered = sorted(db.list_stocks(list_id), key=lambda s: categories.sort_key(s.get("category")))
+    stocks = db.list_stocks(list_id)
+    ordered = sorted(stocks, key=category_rank(db.list_category_names(list_id), stocks))
     now = [(s["symbol"], s.get("targetPrice"), s.get("category") or categories.OTHER) for s in ordered]
     return now != [(r["symbol"], r["target"], r.get("category") or categories.OTHER) for r in saved["rows"]]
+
+
+def only_category(payload: dict, category: str) -> dict:
+    """A copy of a saved sheet with just one category's stocks (renumbered), for a per-category download."""
+    rows = [{**r, "sr": i} for i, r in enumerate(
+        (r for r in payload["rows"] if (r.get("category") or categories.OTHER) == category), start=1)]
+    return {**payload, "rows": rows, "prevDates": _prev_dates(rows)}
 
 
 def list_saved(list_id: str) -> list[dict]:

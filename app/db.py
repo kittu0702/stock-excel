@@ -41,6 +41,14 @@ stocks = Table(
     Column("category", String(60)),
     UniqueConstraint("list_id", "symbol"),
 )
+list_categories_t = Table(
+    "categories", meta,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("list_id", String(40), ForeignKey("lists.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("name", String(40), nullable=False),
+    Column("position", Integer, nullable=False),
+    UniqueConstraint("list_id", "name"),
+)
 snapshots = Table(
     "snapshots", meta,
     Column("list_id", String(40), ForeignKey("lists.id", ondelete="CASCADE"), primary_key=True),
@@ -122,6 +130,8 @@ def create_list(seed: bool = True) -> str:
             for i, (sym, name) in enumerate(SEED, start=1):
                 c.execute(insert(stocks).values(list_id=list_id, symbol=sym, name=name, position=i,
                                                 category=SEED_CATEGORY.get(sym)))
+                if SEED_CATEGORY.get(sym):
+                    _ensure_category(c, list_id, SEED_CATEGORY[sym])
     return list_id
 
 
@@ -175,17 +185,78 @@ def add_stock(list_id: str, symbol: str, name: str, target: float | None, catego
     with engine().begin() as c:
         pos = c.execute(select(func.coalesce(func.max(stocks.c.position), 0))
                         .where(stocks.c.list_id == list_id)).scalar() + 1
+        if category:
+            _ensure_category(c, list_id, category)
         new_id = c.execute(insert(stocks).values(list_id=list_id, symbol=symbol, name=name, target_price=target,
                                                  position=pos, category=category)).inserted_primary_key[0]
         return _out(c.execute(select(stocks).where(stocks.c.id == new_id)).one())
 
 
 def set_category(list_id: str, stock_id: int, category: str | None) -> dict | None:
+    """Put a stock in a category; None means Other, stored as '' so it is a choice (NULL = not decided yet,
+    which the sheet fills in from Yahoo). The category is added to the list if it isn't there yet."""
     where = (stocks.c.id == stock_id) & (stocks.c.list_id == list_id)
     with engine().begin() as c:
-        c.execute(update(stocks).where(where).values(category=category))
+        if category:
+            _ensure_category(c, list_id, category)
+        c.execute(update(stocks).where(where).values(category=category or ""))
         r = c.execute(select(stocks).where(where)).first()
         return _out(r) if r else None
+
+
+# ---------------------------------------------------------------- categories (per list)
+
+MAX_CATEGORIES = 30
+OTHER = "Other"  # stocks without a category; always exists, can't be added or deleted
+
+
+def _ensure_category(c, list_id: str, name: str) -> None:
+    have = {n.lower() for (n,) in c.execute(select(list_categories_t.c.name).where(list_categories_t.c.list_id == list_id))}
+    if name.lower() in have or name == OTHER:
+        return
+    pos = c.execute(select(func.coalesce(func.max(list_categories_t.c.position), 0))
+                    .where(list_categories_t.c.list_id == list_id)).scalar() + 1
+    c.execute(insert(list_categories_t).values(list_id=list_id, name=name, position=pos))
+
+
+def list_category_names(list_id: str) -> list[str]:
+    """The list's categories in the order they were made. Names used by stocks (e.g. from before this
+    feature existed) are added first, so nothing is ever missing from the buttons."""
+    with engine().begin() as c:
+        for (name,) in c.execute(select(stocks.c.category).where(stocks.c.list_id == list_id)
+                                 .where(stocks.c.category.is_not(None)).where(stocks.c.category != "")
+                                 .distinct().order_by(stocks.c.category)).all():
+            _ensure_category(c, list_id, name)
+        q = select(list_categories_t.c.name).where(list_categories_t.c.list_id == list_id) \
+            .order_by(list_categories_t.c.position, list_categories_t.c.id)
+        return [r[0] for r in c.execute(q)]
+
+
+def add_category(list_id: str, name: str) -> str:
+    """Make a new category; ValueError (with a message for the user) if the name isn't allowed."""
+    name = " ".join(name.split())
+    if not name or len(name) > 40 or "/" in name or "\\" in name:
+        raise ValueError("Give the category a name of 1 to 40 characters, without / or \\")
+    if name.lower() == OTHER.lower():
+        raise ValueError("“Other” already exists: it holds stocks without a category")
+    existing = list_category_names(list_id)
+    if any(n.lower() == name.lower() for n in existing):
+        raise ValueError(f"You already have a category called {name}")
+    if len(existing) >= MAX_CATEGORIES:
+        raise ValueError(f"A list can hold up to {MAX_CATEGORIES} categories")
+    with engine().begin() as c:
+        _ensure_category(c, list_id, name)
+    return name
+
+
+def delete_category(list_id: str, name: str) -> bool:
+    """Remove a category; its stocks stay in the list under Other."""
+    with engine().begin() as c:
+        gone = c.execute(delete(list_categories_t).where(
+            (list_categories_t.c.list_id == list_id) & (func.lower(list_categories_t.c.name) == name.lower()))).rowcount
+        c.execute(update(stocks).where((stocks.c.list_id == list_id) & (func.lower(stocks.c.category) == name.lower()))
+                  .values(category=""))
+        return gone > 0
 
 
 def update_target(list_id: str, stock_id: int, target: float | None) -> dict | None:
