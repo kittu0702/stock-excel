@@ -351,16 +351,23 @@ document.addEventListener("change", async (e) => {  // on leaving the cell / Ent
     showError(new Error(f === "pct" ? "Profit % must be a number above -100" : "A price must be a number above 0, or leave it empty")); restore(); return;
   }
   const body = f === "buy" ? { targetPrice: v } : f === "sell" ? { sellPrice: v } : { profitPct: v };
-  try {
-    showError();
-    const st = await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify(body) });
-    const i = allStocks.findIndex((s) => s.id === st.id); if (i >= 0) allStocks[i] = st;
-    const row = lastPayload && lastPayload.rows.find((r) => r.symbol === st.symbol);
-    if (row) { row.target = st.targetPrice; row.sell = st.sellPrice; row.profitPct = st.profitPct;
-               row.pctFromTarget = fromBuyText(row.current, st.targetPrice); }
-    setInputs(id, { buy: st.targetPrice, sell: st.sellPrice, pct: st.profitPct }, null);
-  } catch (err) { showError(err); restore(); }
+  // Saves for one stock go one after another, and only the last answer redraws the cells, so a slow
+  // earlier save can never overwrite what was typed afterwards.
+  queued[id] = (queued[id] || 0) + 1;
+  saveChain[id] = (saveChain[id] || Promise.resolve()).then(async () => {
+    try {
+      showError();
+      const st = await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+      const i = allStocks.findIndex((s) => s.id === st.id); if (i >= 0) allStocks[i] = st;
+      const row = lastPayload && lastPayload.rows.find((r) => r.symbol === st.symbol);
+      if (row) { row.target = st.targetPrice; row.sell = st.sellPrice; row.profitPct = st.profitPct;
+                 row.pctFromTarget = fromBuyText(row.current, st.targetPrice); }
+      if (queued[id] === 1) setInputs(id, { buy: st.targetPrice, sell: st.sellPrice, pct: st.profitPct }, null);
+    } catch (err) { showError(err); if (queued[id] === 1) restore(); }
+    finally { queued[id]--; }
+  });
 });
+const saveChain = {}, queued = {};
 $("stocks").addEventListener("click", async (e) => {
   const id = e.target.dataset.del; if (!id) return;
   if (!confirm("Remove this stock from your list? Past sheets are not changed.")) return;
