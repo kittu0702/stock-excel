@@ -128,27 +128,33 @@ def test_missing_day_stays_aligned(env):
          "low52": 1, "high52": 20, "prev": [{"date": "2026-12-02", "close": 4}], "pctFromTarget": None, "error": None},
     ]
     ws = xlsx(sheets.write_workbook(rows, date(2026, 12, 4), rebuilt=False))["Stocks"]
-    assert [ws["G2"].value, ws["H2"].value] == [9, 8]
-    assert [ws["G3"].value, ws["H3"].value] == [None, 4]
-    assert ws["J3"].value is None and ws["K3"].value == 4
+    assert [ws["I2"].value, ws["J2"].value] == [9, 8]  # Previous 1st / 2nd day
+    assert [ws["I3"].value, ws["J3"].value] == [None, 4]
+    assert ws["L3"].value is None and ws["M3"].value == 4  # Day -1 / Day -2
 
 
 def test_workbook_layout(env):
     lid = db.create_list()
-    db.update_target(lid, db.list_stocks(lid)[0]["id"], 1.0)  # far below price -> target reached, green
+    reliance = db.list_stocks(lid)[0]["id"]
+    db.update_prices(lid, reliance, target_price=1.0, sell_price=1.25)  # buy target far below the price
     wb = xlsx(sheets.workbook_bytes(sheets.generate(lid, date(2026, 12, 4))))
     ws = wb["Stocks"]
     head = [c.value for c in ws[1]]
-    assert head[:9] == sheets.HEADERS
-    assert head[9].startswith("Day -1\n") and head[38].startswith("Day -30\n")
-    assert head[39:] == ["% From Target", "Symbol", "Price Date", "Category"]
+    assert head[:11] == sheets.HEADERS
+    assert head[3:6] == ["Target Price to Buy", "Target Price to Sell", "Profit % (Sell vs Buy)"]
+    assert head[11].startswith("Day -1\n") and head[40].startswith("Day -30\n")
+    assert head[41:] == ["% From Buy Target", "Symbol", "Price Date", "Category"]
     assert ws.max_row == 4
     # grouped by the list's categories, in the order they were made (the Book1 order for the three seed stocks)
-    assert [ws.cell(row=r, column=43).value for r in (2, 3, 4)] == ["Oil & Gas", "IT & Software", "Hospitals & Healthcare"]
+    assert [ws.cell(row=r, column=45).value for r in (2, 3, 4)] == ["Oil & Gas", "IT & Software", "Hospitals & Healthcare"]
     assert ws["B2"].value == "Reliance Industries Limited" and ws["A4"].value == 3
     assert ws["B4"].value == "Apollo Hospitals Enterprise Limited"
-    assert ws["G2"].value == ws["J2"].value  # previous 1st day == Day -1
-    assert ws["C2"].fill.fgColor.rgb.endswith("C6EFCE")  # Reliance has the target set
+    assert ws["I2"].value == ws["L2"].value  # previous 1st day == Day -1
+    assert (ws["D2"].value, ws["E2"].value) == (1.0, 1.25) and ws["D3"].value is None
+    # live formulas: the profit % and the % from buy target follow whatever is typed into the price cells
+    assert ws["F2"].value.startswith("=IF(") and "(E2-D2)/D2*100" in ws["F2"].value
+    assert "(C2-D2)/D2" in ws["AP2"].value and "(C4-D4)/D4" in ws["AP4"].value  # AP = % From Buy Target
+    assert ws.conditional_formatting  # green / red follow the numbers too
     assert ws.freeze_panes == "C2"
     assert wb["Info"]["B1"].value == "2026-12-04"
 
@@ -175,6 +181,51 @@ def test_lists_are_private_to_their_link(client, lid):
 def test_unknown_or_bad_list_link(client):
     assert client.get("/api/lists/doesNotExist123/stocks").status_code == 404
     assert client.get("/api/lists/bad!id/stocks").status_code == 404
+
+
+def test_buy_sell_and_profit_percent_stay_linked(client, lid):
+    s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "targetPrice": 100, "sellPrice": 120}).json()
+    assert (s["targetPrice"], s["sellPrice"], s["profitPct"]) == (100, 120, 20.0)  # ((120-100)/100)*100
+    url = f"/api/lists/{lid}/stocks/{s['id']}"
+
+    # change the buy price: the % follows, the sell price stays
+    r = client.patch(url, json={"targetPrice": 80}).json()
+    assert (r["targetPrice"], r["sellPrice"], r["profitPct"]) == (80, 120, 50.0)
+    # change the sell price: the % follows
+    r = client.patch(url, json={"sellPrice": 88}).json()
+    assert (r["sellPrice"], r["profitPct"]) == (88, 10.0)
+    # change the %: the sell price follows (80 * 1.25 = 100)
+    r = client.patch(url, json={"profitPct": 25}).json()
+    assert (r["targetPrice"], r["sellPrice"], r["profitPct"]) == (80, 100.0, 25.0)
+    # a loss is allowed: -10 % -> 72
+    r = client.patch(url, json={"profitPct": -10}).json()
+    assert (r["sellPrice"], r["profitPct"]) == (72.0, -10.0)
+    # buy and % in one go use the new buy price
+    r = client.patch(url, json={"targetPrice": 200, "profitPct": 5}).json()
+    assert (r["targetPrice"], r["sellPrice"], r["profitPct"]) == (200, 210.0, 5.0)
+    # changing the category or only the buy price doesn't disturb the others
+    assert client.patch(url, json={"category": "Other"}).json()["sellPrice"] == 210.0
+    # clearing the %: no sell price; no buy price: no %
+    assert client.patch(url, json={"profitPct": None}).json()["sellPrice"] is None
+    client.patch(url, json={"sellPrice": 50})
+    assert client.patch(url, json={"targetPrice": None}).json()["profitPct"] is None
+    # a % needs a buy price to work from; nonsense is refused
+    assert client.patch(url, json={"profitPct": 10}).status_code == 422
+    assert client.patch(url, json={"profitPct": -100}).status_code == 422
+    assert client.patch(url, json={"sellPrice": 0}).status_code == 422
+
+
+def test_sheet_carries_sell_price_and_profit_percent(client, lid):
+    s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "targetPrice": 100, "sellPrice": 125}).json()
+    row = next(r for r in client.post(f"/api/lists/{lid}/sheets/refresh").json()["rows"] if r["symbol"] == "INFY.NS")
+    assert (row["target"], row["sell"], row["profitPct"]) == (100, 125, 25.0)
+    client.patch(f"/api/lists/{lid}/stocks/{s['id']}", json={"profitPct": 50})  # editing makes today's sheet follow
+    row = next(r for r in client.get(f"/api/lists/{lid}/sheets/2026-12-04").json()["rows"] if r["symbol"] == "INFY.NS")
+    assert (row["sell"], row["profitPct"]) == (150.0, 50.0)
+    ws = xlsx(client.get(f"/api/lists/{lid}/sheets/2026-12-04/download").content)["Stocks"]
+    by_name = {ws.cell(row=i, column=2).value: i for i in range(2, ws.max_row + 1)}
+    i = by_name["Infosys Limited"]
+    assert (ws.cell(row=i, column=4).value, ws.cell(row=i, column=5).value) == (100, 150.0)
 
 
 def test_api_stock_crud(client, lid):
@@ -325,6 +376,27 @@ def test_add_and_delete_categories(client, lid):
     assert "IT & Software" not in [r["category"] for r in rows]
 
 
+def test_rename_category(client, lid):
+    base = f"/api/lists/{lid}/categories"
+    client.post(base, json={"name": "Picks"})
+    tcs = next(s for s in client.get(f"/api/lists/{lid}/stocks").json() if s["symbol"] == "TCS.NS")
+    client.patch(f"/api/lists/{lid}/stocks/{tcs['id']}", json={"category": "Picks"})
+    client.post(f"/api/lists/{lid}/sheets/refresh")
+
+    assert client.patch(f"{base}/picks", json={"name": "  Long  term "}).json() == {"name": "Long term"}
+    assert client.get(base).json()[-1] == "Long term" and "Picks" not in client.get(base).json()  # same place in order
+    assert next(s for s in client.get(f"/api/lists/{lid}/stocks").json() if s["symbol"] == "TCS.NS")["category"] == "Long term"
+    # today's sheet shows the new name straight away
+    rows = client.get(f"/api/lists/{lid}/sheets/2026-12-04").json()["rows"]
+    assert next(r for r in rows if r["symbol"] == "TCS.NS")["category"] == "Long term"
+    # only capitals changed
+    assert client.patch(f"{base}/Long%20term", json={"name": "LONG TERM"}).json() == {"name": "LONG TERM"}
+    # not allowed: a name another category has, Other, a missing category
+    assert client.patch(f"{base}/LONG%20TERM", json={"name": "oil & gas"}).status_code == 422
+    assert client.patch(f"{base}/LONG%20TERM", json={"name": "Other"}).status_code == 422
+    assert client.patch(f"{base}/Nope", json={"name": "X"}).status_code == 404
+
+
 def test_add_stock_straight_into_a_category(client, lid):
     client.post(f"/api/lists/{lid}/categories", json={"name": "Watchlist"})
     s = client.post(f"/api/lists/{lid}/stocks", json={"symbol": "INFY.NS", "category": "watchlist"}).json()
@@ -347,7 +419,7 @@ def test_excel_download_for_one_category(client, lid):
     ws = xlsx(r.content)["Stocks"]
     assert ws.max_row == 3  # header + TCS + INFY
     assert [ws.cell(row=i, column=1).value for i in (2, 3)] == [1, 2]  # renumbered
-    assert {ws.cell(row=i, column=43).value for i in (2, 3)} == {"IT & Software"}
+    assert {ws.cell(row=i, column=45).value for i in (2, 3)} == {"IT & Software"}
     assert client.get(f"/api/lists/{lid}/sheets/{day}/download?category=Nope").status_code == 422
     empty = xlsx(client.get(f"/api/lists/{lid}/sheets/{day}/download?category=Other").content)["Stocks"]
     assert empty.max_row == 1  # nothing uncategorised: just the header

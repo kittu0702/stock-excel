@@ -36,9 +36,10 @@ stocks = Table(
     Column("list_id", String(40), ForeignKey("lists.id", ondelete="CASCADE"), nullable=False, index=True),
     Column("symbol", String(40), nullable=False),
     Column("name", String(200), nullable=False),
-    Column("target_price", Float),
+    Column("target_price", Float),  # "Target price to buy"
     Column("position", Integer, nullable=False),
     Column("category", String(60)),
+    Column("sell_price", Float),  # "Target price to sell"; the profit % is always worked out from the two
     UniqueConstraint("list_id", "symbol"),
 )
 list_categories_t = Table(
@@ -111,9 +112,11 @@ def init_db() -> None:
     meta.create_all(engine())
     # Databases made before categories existed: add the column once (existing stocks stay uncategorised).
     cols = {c["name"] for c in inspect(engine()).get_columns("stocks")}
-    if "category" not in cols:
-        with engine().begin() as c:
+    with engine().begin() as c:
+        if "category" not in cols:
             c.execute(text("ALTER TABLE stocks ADD COLUMN category VARCHAR(60)"))
+        if "sell_price" not in cols:
+            c.execute(text("ALTER TABLE stocks ADD COLUMN sell_price FLOAT"))
 
 
 def _now() -> datetime:
@@ -166,7 +169,19 @@ def prune_inactive(days: int = 180) -> int:
 
 def _out(r) -> dict:
     return {"id": r.id, "symbol": r.symbol, "name": r.name, "targetPrice": r.target_price,
-            "category": r.category}
+            "sellPrice": r.sell_price, "profitPct": profit_pct(r.target_price, r.sell_price), "category": r.category}
+
+
+def profit_pct(buy: float | None, sell: float | None) -> float | None:
+    """((sell - buy) / buy) * 100, or None when either price is missing."""
+    if not buy or sell is None:
+        return None
+    return round((sell - buy) / buy * 100, 2)
+
+
+def sell_from_pct(buy: float, pct: float) -> float:
+    """The sell price that gives `pct` profit on `buy`."""
+    return round(buy * (1 + pct / 100), 2)
 
 
 def list_stocks(list_id: str) -> list[dict]:
@@ -181,14 +196,15 @@ def list_stock(list_id: str, stock_id: int) -> dict | None:
     return _out(r) if r else None
 
 
-def add_stock(list_id: str, symbol: str, name: str, target: float | None, category: str | None = None) -> dict:
+def add_stock(list_id: str, symbol: str, name: str, target: float | None, category: str | None = None,
+              sell: float | None = None) -> dict:
     with engine().begin() as c:
         pos = c.execute(select(func.coalesce(func.max(stocks.c.position), 0))
                         .where(stocks.c.list_id == list_id)).scalar() + 1
         if category:
             _ensure_category(c, list_id, category)
         new_id = c.execute(insert(stocks).values(list_id=list_id, symbol=symbol, name=name, target_price=target,
-                                                 position=pos, category=category)).inserted_primary_key[0]
+                                                 sell_price=sell, position=pos, category=category)).inserted_primary_key[0]
         return _out(c.execute(select(stocks).where(stocks.c.id == new_id)).one())
 
 
@@ -232,13 +248,18 @@ def list_category_names(list_id: str) -> list[str]:
         return [r[0] for r in c.execute(q)]
 
 
-def add_category(list_id: str, name: str) -> str:
-    """Make a new category; ValueError (with a message for the user) if the name isn't allowed."""
+def _clean_name(name: str) -> str:
     name = " ".join(name.split())
     if not name or len(name) > 40 or "/" in name or "\\" in name:
         raise ValueError("Give the category a name of 1 to 40 characters, without / or \\")
     if name.lower() == OTHER.lower():
-        raise ValueError("“Other” already exists: it holds stocks without a category")
+        raise ValueError("“Other” is the built-in group for stocks without a category, so it can't be used as a name")
+    return name
+
+
+def add_category(list_id: str, name: str) -> str:
+    """Make a new category; ValueError (with a message for the user) if the name isn't allowed."""
+    name = _clean_name(name)
     existing = list_category_names(list_id)
     if any(n.lower() == name.lower() for n in existing):
         raise ValueError(f"You already have a category called {name}")
@@ -247,6 +268,24 @@ def add_category(list_id: str, name: str) -> str:
     with engine().begin() as c:
         _ensure_category(c, list_id, name)
     return name
+
+
+def rename_category(list_id: str, old: str, new: str) -> str | None:
+    """Rename a category (its stocks and its place in the order stay). None if there is no such category;
+    ValueError if the new name isn't allowed. Changing only capital letters is fine."""
+    new = _clean_name(new)
+    names = list_category_names(list_id)
+    current = next((n for n in names if n.lower() == old.lower()), None)
+    if current is None:
+        return None
+    if any(n.lower() == new.lower() and n != current for n in names):
+        raise ValueError(f"You already have a category called {new}")
+    with engine().begin() as c:
+        c.execute(update(list_categories_t).where((list_categories_t.c.list_id == list_id)
+                                                  & (list_categories_t.c.name == current)).values(name=new))
+        c.execute(update(stocks).where((stocks.c.list_id == list_id) & (stocks.c.category == current))
+                  .values(category=new))
+    return new
 
 
 def delete_category(list_id: str, name: str) -> bool:
@@ -259,12 +298,19 @@ def delete_category(list_id: str, name: str) -> bool:
         return gone > 0
 
 
-def update_target(list_id: str, stock_id: int, target: float | None) -> dict | None:
+def update_prices(list_id: str, stock_id: int, **values: float | None) -> dict | None:
+    """Change target_price (buy) and/or sell_price of a stock; only the given ones change."""
+    assert set(values) <= {"target_price", "sell_price"}
     where = (stocks.c.id == stock_id) & (stocks.c.list_id == list_id)
     with engine().begin() as c:
-        c.execute(update(stocks).where(where).values(target_price=target))
+        if values:
+            c.execute(update(stocks).where(where).values(**values))
         r = c.execute(select(stocks).where(where)).first()
         return _out(r) if r else None
+
+
+def update_target(list_id: str, stock_id: int, target: float | None) -> dict | None:
+    return update_prices(list_id, stock_id, target_price=target)
 
 
 def delete_stock(list_id: str, stock_id: int) -> bool:

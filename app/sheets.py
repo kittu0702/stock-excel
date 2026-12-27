@@ -7,6 +7,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from openpyxl import Workbook
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -58,7 +59,8 @@ def build_rows(stocks: list[dict], asof: date, order: list[str] | None = None) -
     stocks = sorted(stocks, key=category_rank(order, stocks))  # stable: keeps list order inside a category
     for i, s in enumerate(stocks, start=1):
         row = {
-            "sr": i, "name": s["name"], "symbol": s["symbol"], "target": s.get("targetPrice"),
+            "sr": i, "name": s["name"], "symbol": s["symbol"], "target": s.get("targetPrice"),  # target = price to buy
+            "sell": s.get("sellPrice"), "profitPct": db.profit_pct(s.get("targetPrice"), s.get("sellPrice")),
             "category": s.get("category") or categories.OTHER,
             "current": None, "priceDate": None, "low52": None, "high52": None,
             "prev": [], "pctFromTarget": None, "error": None, "note": None,
@@ -96,13 +98,17 @@ def build_rows(stocks: list[dict], asof: date, order: list[str] | None = None) -
 # ---------------------------------------------------------------- workbook
 
 HEADERS = [
-    "Sr. No.", "Stock Name", "Current Price", "Target Price", "52-Week Low", "52-Week High",
+    "Sr. No.", "Stock Name", "Current Price", "Target Price to Buy", "Target Price to Sell", "Profit % (Sell vs Buy)",
+    "52-Week Low", "52-Week High",
     "Previous 1st Day (Closing Price)", "Previous 2nd Day (Closing Price)", "Previous 3rd Day (Closing Price)",
 ]
+# Column numbers the formulas refer to (A=1 ...): D = buy, E = sell, F = profit %, C = current price.
+COL_CURRENT, COL_BUY, COL_SELL, COL_PROFIT = 3, 4, 5, 6
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 HEAD_FONT = Font(bold=True, color="FFFFFF")
 SUB_FILL = PatternFill("solid", fgColor="DDEBF7")
-GREEN = PatternFill("solid", fgColor="C6EFCE")
+GREEN = PatternFill("solid", bgColor="C6EFCE", fgColor="C6EFCE")
+INPUT_FILL = PatternFill("solid", fgColor="FFF9DB")  # pale yellow: cells you type into
 RED_FONT = Font(color="9C0006")
 GREEN_FONT = Font(color="006100", bold=True)
 THIN = Side(style="thin", color="BFBFBF")
@@ -136,7 +142,7 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
         d = dates[n - 1] if n - 1 < len(dates) else None
         label = datetime.fromisoformat(d).strftime("%d-%b-%Y") if d else "—"
         headers.append(f"Day -{n}\n{label}")
-    headers += ["% From Target", "Symbol", "Price Date", "Category"]
+    headers += ["% From Buy Target", "Symbol", "Price Date", "Category"]
 
     ws.append(headers)
     for col, _ in enumerate(headers, start=1):
@@ -149,31 +155,43 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
     for r in rows:
         prev_by_date = {p["date"]: p["close"] for p in r["prev"]}
         prev_cols = [prev_by_date.get(d) for d in dates] + [None] * (PREV_DAYS - len(dates))
+        rr = ws.max_row + 1  # the row this stock goes in; the formulas below point at it
+        cur, buy, sell = (f"{get_column_letter(c)}{rr}" for c in (COL_CURRENT, COL_BUY, COL_SELL))
+        # Profit % and % From Buy Target are formulas, so editing a price in Excel updates them at once.
+        profit = f'=IF(AND(ISNUMBER({buy}),ISNUMBER({sell}),{buy}<>0),ROUND(({sell}-{buy})/{buy}*100,2),"")'
+        from_buy = f'=IF(AND(ISNUMBER({cur}),ISNUMBER({buy}),{buy}<>0),({cur}-{buy})/{buy},"")'
         values = [
-            r["sr"], r["name"], r["current"], r["target"], r["low52"], r["high52"], *prev_cols[:3],
-            *prev_cols,
-            (r["pctFromTarget"] / 100) if r["pctFromTarget"] is not None else None,
-            r["symbol"], r["priceDate"] or r["error"], r.get("category") or categories.OTHER,
+            r["sr"], r["name"], r["current"], r["target"], r.get("sell"), profit, r["low52"], r["high52"],
+            *prev_cols[:3], *prev_cols,
+            from_buy, r["symbol"], r["priceDate"] or r["error"], r.get("category") or categories.OTHER,
         ]
         ws.append(values)
-        rr = ws.max_row
         for col in range(1, len(values) + 1):
             c = ws.cell(row=rr, column=col)
             c.border = BORDER
             if 3 <= col < len(values) - 3:
                 c.number_format = NUM
-        pct = ws.cell(row=rr, column=len(values) - 3)
-        pct.number_format = "+0.00%;-0.00%;0.00%"
-        if r["pctFromTarget"] is not None:
-            if r["pctFromTarget"] >= 0:  # current price has reached the target
-                ws.cell(row=rr, column=3).fill = GREEN
-                pct.font = GREEN_FONT
-            else:
-                pct.font = RED_FONT
+        ws.cell(row=rr, column=COL_PROFIT).number_format = '+0.00"%";-0.00"%";0.00"%"'
+        ws.cell(row=rr, column=len(values) - 3).number_format = "+0.00%;-0.00%;0.00%"
+        for col in (COL_BUY, COL_SELL):  # the cells meant to be typed into
+            ws.cell(row=rr, column=col).fill = INPUT_FILL
         if r["error"]:
             ws.cell(row=rr, column=len(values) - 1).font = RED_FONT
 
-    widths = {1: 8, 2: 38, 3: 14, 4: 14, 5: 14, 6: 14, 7: 17, 8: 17, 9: 17}
+    # Colours follow the numbers, so they stay right after an edit: green once the current price has reached
+    # the buy target, red text while below it.
+    last = ws.max_row
+    cur0, buy0, from_buy_col = f"${get_column_letter(COL_CURRENT)}2", f"${get_column_letter(COL_BUY)}2", len(headers) - 3
+    if last >= 2:
+        reached = f"AND(ISNUMBER({cur0}),ISNUMBER({buy0}),{buy0}<>0,{cur0}>={buy0})"
+        ws.conditional_formatting.add(f"{get_column_letter(COL_CURRENT)}2:{get_column_letter(COL_CURRENT)}{last}",
+                                      FormulaRule(formula=[reached], fill=GREEN))
+        pct_range = f"{get_column_letter(from_buy_col)}2:{get_column_letter(from_buy_col)}{last}"
+        ws.conditional_formatting.add(pct_range, FormulaRule(formula=[reached], font=GREEN_FONT))
+        ws.conditional_formatting.add(pct_range, FormulaRule(
+            formula=[f"AND(ISNUMBER({cur0}),ISNUMBER({buy0}),{buy0}<>0,{cur0}<{buy0})"], font=RED_FONT))
+
+    widths = {1: 8, 2: 38, 3: 14, 4: 16, 5: 16, 6: 16, 7: 14, 8: 14, 9: 17, 10: 17, 11: 17}
     for col in range(1, len(headers) + 1):
         ws.column_dimensions[get_column_letter(col)].width = widths.get(col, 13)
     ws.column_dimensions[get_column_letter(len(headers) - 2)].width = 16
@@ -196,7 +214,12 @@ def write_workbook(rows: list[dict], asof: date, rebuilt: bool, generated_at: st
         ("Current Price", "Closing price on the sheet date (live price if created during market hours)"),
         ("Day -1 … Day -30", "Closing prices of the 30 trading days before the price date "
                               "(Previous 1st/2nd/3rd Day = Day -1/-2/-3). Blank = no price from the source that day"),
-        ("% From Target", "(Current − Target) ÷ Target. Green = target reached"),
+        ("Target Price to Buy / Sell", "The two pale-yellow columns are yours to edit. Type a new price in Excel and the "
+                                      "percentages recalculate"),
+        ("Profit % (Sell vs Buy)", "((Sell − Buy) ÷ Buy) × 100, a formula. To go the other way (set a profit % and get "
+                                   "the sell price) use the app's page: a sheet can't follow both directions"),
+        ("% From Buy Target", "(Current − Buy target) ÷ Buy target, a formula. Green = current price has reached the "
+                              "buy target, red = still below it"),
         ("Category", "Stocks are grouped by category (banks, pharma, IT…) taken from Yahoo Finance's sector/industry"),
         ("Source", "Yahoo Finance (may be delayed). For information only — not investment advice."),
     ]:
@@ -249,8 +272,10 @@ def is_stale(list_id: str, asof: date, saved: dict) -> bool:
         return False
     stocks = db.list_stocks(list_id)
     ordered = sorted(stocks, key=category_rank(db.list_category_names(list_id), stocks))
-    now = [(s["symbol"], s.get("targetPrice"), s.get("category") or categories.OTHER) for s in ordered]
-    return now != [(r["symbol"], r["target"], r.get("category") or categories.OTHER) for r in saved["rows"]]
+    now = [(s["symbol"], s.get("targetPrice"), s.get("sellPrice"), s.get("category") or categories.OTHER)
+           for s in ordered]
+    return now != [(r["symbol"], r["target"], r.get("sell"), r.get("category") or categories.OTHER)
+                   for r in saved["rows"]]
 
 
 def only_category(payload: dict, category: str) -> dict:

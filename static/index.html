@@ -34,6 +34,7 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
   button:disabled { opacity: .55; cursor: default; }
   button.link { border: 0; background: none; color: var(--red); padding: 4px 8px; }
+  button.link.plain { color: var(--accent); }
   .search { position: relative; flex: 1 1 280px; }
   .search input { width: 100%; }
   .results { position: absolute; z-index: 5; left: 0; right: 0; top: 100%; margin-top: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; list-style: none; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.15); max-height: 320px; overflow: auto; }
@@ -62,7 +63,9 @@
   th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; font-size: 13px; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .target-input { width: 110px; }
+  .tgt { width: 96px; text-align: right; background: #fff9db1f; }
+  .tgt[data-f="pct"] { width: 76px; }
+  td.num:has(.tgt) { white-space: nowrap; }
   #stocks td:nth-child(2) { white-space: normal; min-width: 140px; }
   .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
   .scroll table th { position: sticky; top: 0; background: var(--head); color: #fff; white-space: normal; min-width: 90px; }
@@ -109,8 +112,12 @@
         <ul class="results" id="results" role="listbox" hidden></ul>
       </div>
       <div class="field target">
-        <label for="newtarget">Target price (₹) <span class="muted">optional</span></label>
+        <label for="newtarget">Target price to buy (₹) <span class="muted">optional</span></label>
         <input type="number" id="newtarget" min="0" step="0.05" placeholder="e.g. 1500">
+      </div>
+      <div class="field target">
+        <label for="newsell">Target price to sell (₹) <span class="muted">optional</span></label>
+        <input type="number" id="newsell" min="0" step="0.05" placeholder="e.g. 1800">
       </div>
       <button class="primary addbtn" id="addbtn" disabled>+ Add stock</button>
     </div>
@@ -128,7 +135,7 @@
       <h2 id="stocks-h">My stocks <span class="muted" id="stock-count"></span></h2>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>#</th><th>Stock</th><th>Symbol</th><th>Category</th><th class="num">Target price (₹)</th><th></th></tr></thead>
+          <thead><tr><th>#</th><th>Stock</th><th>Symbol</th><th>Category</th><th class="num">Target price to buy (₹)</th><th class="num">Target price to sell (₹)</th><th class="num">Profit %</th><th></th></tr></thead>
           <tbody id="stocks"></tbody>
         </table>
       </div>
@@ -237,7 +244,8 @@ function renderCats() {
   $("catinfo").innerHTML = pickedCat === "All"
     ? `Showing all ${n} stocks. Pick a category to see only its stocks.`
     : `Showing <b>${esc(pickedCat)}</b> · ${n} stock${n === 1 ? "" : "s"}. A stock you add above goes into ${esc(pickedCat)}.`
-      + (real ? ` <button class="link" data-delcat="${esc(pickedCat)}">Delete this category</button>` : "");
+      + (real ? ` <button class="link plain" data-rencat="${esc(pickedCat)}">Rename</button>`
+              + ` <button class="link" data-delcat="${esc(pickedCat)}">Delete this category</button>` : "");
   const label = pickedCat === "All" ? "" : ` (${pickedCat})`;
   $("dl-today").textContent = `Download today's Excel${label}`;
   $("dl-date").textContent = `Download Excel${label}`;
@@ -250,18 +258,17 @@ function renderStocks(highlightId = null) {
   let lastCat = null;
   $("stocks").innerHTML = list.length ? list.map((s, i) => {
     const cat = catOf(s);
-    const group = pickedCat === "All" && cat !== lastCat ? `<tr class="group"><td colspan="6">${esc(cat)}</td></tr>` : "";
+    const group = pickedCat === "All" && cat !== lastCat ? `<tr class="group"><td colspan="8">${esc(cat)}</td></tr>` : "";
     lastCat = cat;
     return group + `
     <tr class="${s.id === highlightId ? "flash" : ""}">
       <td>${i + 1}</td><td>${esc(s.name)}</td><td><span class="tag">${esc(s.symbol)}</span></td>
       <td><select class="cat-select" data-cat="${s.id}" aria-label="Category of ${esc(s.name)}">
         ${[...categoryNames, OTHER].map((c) => `<option ${c === cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></td>
-      <td class="num"><input class="target-input" type="number" min="0" step="0.05" data-id="${s.id}"
-           value="${s.targetPrice ?? ""}" placeholder="optional" aria-label="Target price for ${esc(s.name)}"></td>
+      ${priceCells(s.id, s.targetPrice, s.sellPrice, s.profitPct, false, s.name)}
       <td><button class="link" data-del="${s.id}" aria-label="Remove ${esc(s.name)}">Remove</button></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="6" class="muted">${pickedCat === "All" ? "No stocks yet. Use “Add a stock” above." : `No stocks in ${esc(pickedCat)} yet. Use “Add a stock” above to put one here.`}</td></tr>`;
+  }).join("") : `<tr><td colspan="8" class="muted">${pickedCat === "All" ? "No stocks yet. Use “Add a stock” above." : `No stocks in ${esc(pickedCat)} yet. Use “Add a stock” above to put one here.`}</td></tr>`;
 }
 
 $("cats").addEventListener("click", async (e) => {
@@ -276,6 +283,17 @@ $("cats").addEventListener("click", async (e) => {
   if (b.dataset.catBtn !== undefined) { pickedCat = b.dataset.catBtn; renderCats(); renderStocks(); if (lastPayload) renderPreview(lastPayload); }
 });
 $("catinfo").addEventListener("click", async (e) => {
+  const old = e.target.dataset.rencat;
+  if (old) {
+    const name = prompt(`New name for the category “${old}” (its stocks stay in it):`, old);
+    if (!name || !name.trim() || name.trim() === old) return;
+    try {
+      showError();
+      const c = await api(`${base()}/categories/${encodeURIComponent(old)}`, { method: "PATCH", body: JSON.stringify({ name }) });
+      pickedCat = c.name; await loadStocks(); await view(today);
+    } catch (err) { showError(err); }
+    return;
+  }
   const name = e.target.dataset.delcat; if (!name) return;
   const n = allStocks.filter((s) => catOf(s) === name).length;
   if (!confirm(`Delete the category “${name}”?${n ? ` Its ${n} stock${n === 1 ? "" : "s"} stay in your list, under Other.` : ""}`)) return;
@@ -289,10 +307,59 @@ $("stocks").addEventListener("change", async (e) => {
     catch (err) { showError(err); }
     return;
   }
-  const id = e.target.dataset.id; if (!id) return;
-  const v = e.target.value.trim();
-  try { showError(); await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify({ targetPrice: v ? Number(v) : null }) }); await view(today); }
-  catch (err) { showError(err); }
+});
+
+// ---------- buy price, sell price and profit %: three linked, editable cells (in the stock list and in today's sheet)
+// profit % = ((sell - buy) / buy) * 100. Changing buy or sell changes the %; changing the % changes the sell price.
+const num = (v) => { v = String(v ?? "").trim(); return v === "" || !isFinite(Number(v)) ? null : Number(v); };
+const round2 = (x) => Math.round(x * 100) / 100;
+const pctOf = (b, s) => (b > 0 && s != null ? round2(((s - b) / b) * 100) : null);
+const inputVal = (v) => (v == null ? "" : String(v));
+function priceCells(id, buy, sell, pct, readOnly, name = "") {
+  if (readOnly) return `<td class="num">${fmt(buy)}</td><td class="num">${fmt(sell)}</td><td class="num">${pct == null ? "—" : pct.toFixed(2) + "%"}</td>`;
+  const f = (field, v, step, label, ph) => `<td class="num"><input class="tgt" type="number" step="${step}" data-id="${id}" data-f="${field}" value="${inputVal(v)}" placeholder="${ph}" aria-label="${label} for ${esc(name)}"></td>`;
+  return f("buy", buy, "0.05", "Target price to buy", "optional") + f("sell", sell, "0.05", "Target price to sell", "optional") + f("pct", pct, "0.1", "Profit percent", "%");
+}
+const fromBuyText = (cur, buy) => (cur == null || !(buy > 0) ? null : round2(((cur - buy) / buy) * 100));
+function showFromBuy(tr, buy) {  // the "% from buy target" cell and the green current price follow the buy price
+  const cell = tr.querySelector(".pft"); if (!cell) return;
+  const v = fromBuyText(num(cell.dataset.cur), buy);
+  cell.textContent = v == null ? "—" : (v > 0 ? "+" : "") + v.toFixed(2) + "%";
+  cell.className = `num pft ${v == null ? "" : v >= 0 ? "pos" : "neg"}`;
+  const c = tr.querySelector(".curc"); if (c) c.classList.toggle("hit", v != null && v >= 0);
+}
+function setInputs(id, values, except) {  // copy buy/sell/% into every row of this stock (both tables)
+  document.querySelectorAll(`.tgt[data-id="${id}"]`).forEach((el) => { if (el !== except && el !== document.activeElement) el.value = inputVal(values[el.dataset.f]); });
+  document.querySelectorAll(`.tgt[data-id="${id}"]`).forEach((el) => { const tr = el.closest("tr"); if (tr) showFromBuy(tr, values.buy); });
+}
+document.addEventListener("input", (e) => {  // live: nothing is saved yet, the other two cells just follow
+  const el = e.target; if (!el.classList || !el.classList.contains("tgt")) return;
+  const tr = el.closest("tr"), get = (f) => tr.querySelector(`.tgt[data-f="${f}"]`);
+  let b = num(get("buy").value), s = num(get("sell").value), p = num(get("pct").value);
+  if (el.dataset.f === "pct") {
+    if (b > 0 && p != null && p > -100) { s = round2(b * (1 + p / 100)); get("sell").value = inputVal(s); }
+    else if (p == null) { s = null; get("sell").value = ""; }
+  } else { p = pctOf(b, s); get("pct").value = inputVal(p); }
+  setInputs(el.dataset.id, { buy: b, sell: s, pct: p }, null);
+});
+document.addEventListener("change", async (e) => {  // on leaving the cell / Enter: save it
+  const el = e.target; if (!el.classList || !el.classList.contains("tgt")) return;
+  const id = el.dataset.id, f = el.dataset.f, v = num(el.value);
+  const before = allStocks.find((s) => String(s.id) === id);
+  const restore = () => setInputs(id, { buy: before?.targetPrice, sell: before?.sellPrice, pct: before?.profitPct }, null);
+  if (el.value.trim() !== "" && (v == null || (f !== "pct" && !(v > 0)) || (f === "pct" && !(v > -100)))) {
+    showError(new Error(f === "pct" ? "Profit % must be a number above -100" : "A price must be a number above 0, or leave it empty")); restore(); return;
+  }
+  const body = f === "buy" ? { targetPrice: v } : f === "sell" ? { sellPrice: v } : { profitPct: v };
+  try {
+    showError();
+    const st = await api(`${base()}/stocks/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    const i = allStocks.findIndex((s) => s.id === st.id); if (i >= 0) allStocks[i] = st;
+    const row = lastPayload && lastPayload.rows.find((r) => r.symbol === st.symbol);
+    if (row) { row.target = st.targetPrice; row.sell = st.sellPrice; row.profitPct = st.profitPct;
+               row.pctFromTarget = fromBuyText(row.current, st.targetPrice); }
+    setInputs(id, { buy: st.targetPrice, sell: st.sellPrice, pct: st.profitPct }, null);
+  } catch (err) { showError(err); restore(); }
 });
 $("stocks").addEventListener("click", async (e) => {
   const id = e.target.dataset.del; if (!id) return;
@@ -347,21 +414,21 @@ $("results").addEventListener("mousedown", (e) => {
   const li = e.target.closest("li[data-i]"); if (li) { e.preventDefault(); choose(items[+li.dataset.i]); }
 });
 $("q").addEventListener("blur", () => setTimeout(closeResults, 150));
-$("newtarget").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitAdd(); } });
+for (const id of ["newtarget", "newsell"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitAdd(); } });
 $("addbtn").addEventListener("click", submitAdd);
 
 async function submitAdd() {
   if (!selected) { addMsg("First type a company name and pick it from the list.", "bad"); $("q").focus(); return; }
-  const t = $("newtarget").value.trim();
-  if (t && !(Number(t) > 0)) { addMsg("Target price must be a number above 0, or leave it empty.", "bad"); return; }
+  const t = $("newtarget").value.trim(), sl = $("newsell").value.trim();
+  if ((t && !(Number(t) > 0)) || (sl && !(Number(sl) > 0))) { addMsg("Target prices must be numbers above 0, or leave them empty.", "bad"); return; }
   const r = selected, btn = $("addbtn");
   btn.disabled = true; btn.textContent = "Adding…";
   try {
     showError();
     const s = await api(`${base()}/stocks`, { method: "POST",
-      body: JSON.stringify({ symbol: r.symbol, name: r.name, targetPrice: t ? Number(t) : null,
+      body: JSON.stringify({ symbol: r.symbol, name: r.name, targetPrice: t ? Number(t) : null, sellPrice: sl ? Number(sl) : null,
         category: pickedCat === "All" ? null : pickedCat }) });  // a category button picked = add into it; All = automatic
-    selected = null; $("q").value = ""; $("newtarget").value = "";
+    selected = null; $("q").value = ""; $("newtarget").value = ""; $("newsell").value = "";
     await loadStocks(s.id);
     addMsg(`✓ Added ${r.name} to ${catOf(s)}. Its prices are in the preview below and in today's Excel.`, "ok");
     $("q").focus();
@@ -397,27 +464,35 @@ function renderPreview(full) {
   current = p.date;
   $("prev-sub").textContent = `· ${p.date}${p.rebuilt ? " (rebuilt from history)" : ""}${pickedCat === "All" ? "" : " · " + pickedCat}`;
   const days = p.prevDates.map((d, i) => `<th class="num">Day -${i + 1}<br>${new Date(d).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</th>`).join("");
-  const head = `<tr><th>Sr.</th><th>Stock</th><th class="num">Current</th><th class="num">Target</th><th class="num">52W Low</th>
+  const editable = p.date === today;  // only today's sheet can be edited; earlier days are history
+  const head = `<tr><th>Sr.</th><th>Stock</th><th class="num">Current</th><th class="num">Target to buy</th><th class="num">Target to sell</th>
+    <th class="num">Profit %</th><th class="num">52W Low</th>
     <th class="num">52W High</th><th class="num">Prev 1st day</th><th class="num">Prev 2nd day</th><th class="num">Prev 3rd day</th>
-    ${days}<th class="num">% from target</th></tr>`;
+    ${days}<th class="num">% from buy target</th></tr>`;
   let lastCat = null;
   const body = p.rows.map((r) => {
     const cat = r.category || "Other";
-    const group = pickedCat === "All" && cat !== lastCat ? `<tr class="group"><td colspan="${10 + p.prevDates.length}">${esc(cat)} <span class="muted">(${p.rows.filter((x) => (x.category || "Other") === cat).length})</span></td></tr>` : "";
+    const group = pickedCat === "All" && cat !== lastCat ? `<tr class="group"><td colspan="${12 + p.prevDates.length}">${esc(cat)} <span class="muted">(${p.rows.filter((x) => (x.category || "Other") === cat).length})</span></td></tr>` : "";
     lastCat = cat;
     return group + rowHtml(r, p);
   }).join("");
   function rowHtml(r, p) {
-    if (r.error) return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td colspan="${8 + p.prevDates.length}" class="neg">${esc(r.error)}</td></tr>`;
+    const stock = editable ? allStocks.find((s) => s.symbol === r.symbol) : null;
+    if (r.error) {  // no price: the buy/sell/% can still be edited
+      const cells = stock ? priceCells(stock.id, r.target, r.sell, r.profitPct, false, r.name) + `<td colspan="${6 + p.prevDates.length}" class="neg">${esc(r.error)}</td>`
+                          : `<td colspan="${9 + p.prevDates.length}" class="neg">${esc(r.error)}</td>`;
+      return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td></td>${cells}</tr>`;
+    }
     const byDate = Object.fromEntries(r.prev.map((x) => [x.date, x.close]));
     const hit = r.pctFromTarget != null && r.pctFromTarget >= 0;
-    return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td class="num ${hit ? "hit" : ""}">${fmt(r.current)}</td>
-      <td class="num">${fmt(r.target)}</td><td class="num">${fmt(r.low52)}</td><td class="num">${fmt(r.high52)}</td>
+    return `<tr><td>${r.sr}</td><td>${esc(r.name)}</td><td class="num curc ${hit ? "hit" : ""}">${fmt(r.current)}</td>
+      ${priceCells(stock ? stock.id : null, r.target, r.sell ?? null, r.profitPct ?? null, !stock, r.name)}
+      <td class="num">${fmt(r.low52)}</td><td class="num">${fmt(r.high52)}</td>
       ${p.prevDates.slice(0, 3).map((d) => `<td class="num">${fmt(byDate[d])}</td>`).join("")}
       ${p.prevDates.map((d) => `<td class="num">${fmt(byDate[d])}</td>`).join("")}
-      <td class="num ${r.pctFromTarget == null ? "" : hit ? "pos" : "neg"}">${r.pctFromTarget == null ? "—" : (r.pctFromTarget > 0 ? "+" : "") + r.pctFromTarget.toFixed(2) + "%"}</td></tr>`;
+      <td class="num pft ${r.pctFromTarget == null ? "" : hit ? "pos" : "neg"}" data-cur="${r.current}">${r.pctFromTarget == null ? "—" : (r.pctFromTarget > 0 ? "+" : "") + r.pctFromTarget.toFixed(2) + "%"}</td></tr>`;
   }
-  $("preview").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="9" class="muted">No stocks in this sheet</td></tr>`}</tbody>`;
+  $("preview").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="11" class="muted">No stocks in this sheet</td></tr>`}</tbody>`;
   const notes = p.rows.filter((r) => r.note);
   $("notes").hidden = !notes.length;
   $("notes").innerHTML = notes.map((r) => `${esc(r.symbol)}: ${esc(r.note)}.`).join("<br>");

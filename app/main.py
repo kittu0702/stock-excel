@@ -41,6 +41,7 @@ class NewStock(BaseModel):
     symbol: str = Field(min_length=1, max_length=40)
     name: str | None = Field(default=None, max_length=200)
     targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+    sellPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
     category: str | None = Field(default=None, max_length=60)
 
 
@@ -49,8 +50,11 @@ class NewCategory(BaseModel):
 
 
 class StockUpdate(BaseModel):
-    """Only the fields that are sent change; category null/empty/'Other' means no category."""
+    """Only the fields that are sent change. targetPrice = price to buy, sellPrice = price to sell,
+    profitPct = the profit % between them (sending it sets the sell price). Category null/empty/'Other' = none."""
     targetPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+    sellPrice: float | None = Field(default=None, gt=0, lt=10_000_000)
+    profitPct: float | None = Field(default=None, gt=-100, lt=1_000_000)
     category: str | None = Field(default=None, max_length=60)
 
 
@@ -151,7 +155,7 @@ def add_stock(list_id: str, body: NewStock):
         name = match["name"] if match else symbol
     # A category picked on the page wins; otherwise Yahoo's sector/industry decides.
     category = (resolve_category(list_id, body.category) or "") if body.category else sheets.find_category(symbol)
-    return db.add_stock(list_id, symbol, name, body.targetPrice, category)
+    return db.add_stock(list_id, symbol, name, body.targetPrice, category, body.sellPrice)
 
 
 def resolve_category(list_id: str, value: str | None) -> str | None:
@@ -178,6 +182,18 @@ def add_category(list_id: str, body: NewCategory):
         raise HTTPException(422, str(e))
 
 
+@app.patch("/api/lists/{list_id}/categories/{name}")
+def rename_category(list_id: str, name: str, body: NewCategory):
+    """Rename a category; its stocks go with it."""
+    try:
+        new = db.rename_category(need_list(list_id), name, body.name)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if new is None:
+        raise HTTPException(404, "Category not found")
+    return {"name": new}
+
+
 @app.delete("/api/lists/{list_id}/categories/{name}", status_code=204)
 def delete_category(list_id: str, name: str):
     """Deletes the category only; its stocks stay in the list, under Other."""
@@ -188,14 +204,30 @@ def delete_category(list_id: str, name: str):
 @app.patch("/api/lists/{list_id}/stocks/{stock_id}")
 def update_stock(list_id: str, stock_id: int, body: StockUpdate):
     list_id = need_list(list_id)
-    s = None
-    if "category" in body.model_fields_set:
-        s = db.set_category(list_id, stock_id, resolve_category(list_id, body.category))
-    if "targetPrice" in body.model_fields_set or s is None:
-        s = db.update_target(list_id, stock_id, body.targetPrice) if "targetPrice" in body.model_fields_set \
-            else db.list_stock(list_id, stock_id)
+    fields = body.model_fields_set
+    s = db.list_stock(list_id, stock_id)
     if s is None:
         raise HTTPException(404, "Stock not found")
+    if "category" in fields:
+        s = db.set_category(list_id, stock_id, resolve_category(list_id, body.category))
+    prices: dict[str, float | None] = {}
+    if "targetPrice" in fields:
+        prices["target_price"] = body.targetPrice
+    if "sellPrice" in fields:
+        prices["sell_price"] = body.sellPrice
+    if "profitPct" in fields:  # the profit % is the one to follow: it decides the sell price
+        if body.profitPct is None:
+            prices["sell_price"] = None
+        else:
+            buy = prices["target_price"] if "target_price" in prices else s["targetPrice"]
+            if not buy:
+                raise HTTPException(422, "Set the target price to buy first, then the profit % can work out the sell price")
+            sell = db.sell_from_pct(buy, body.profitPct)
+            if sell <= 0:
+                raise HTTPException(422, "That profit % gives a sell price of zero or less")
+            prices["sell_price"] = sell
+    if prices:
+        s = db.update_prices(list_id, stock_id, **prices)
     return s
 
 
