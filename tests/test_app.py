@@ -497,3 +497,10 @@ def test_postgres_url_uses_psycopg(monkeypatch):
     assert db.database_url() == "postgresql+psycopg://u:p@host/db?sslmode=require"
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host/db")
     assert db.database_url().startswith("postgresql+psycopg://")
+
+
+def test_price_edit_of_unknown_stock_is_404(client):
+    lid = client.post("/api/lists").json()["id"]
+    assert client.patch(f"/api/lists/{lid}/stocks/999999", json={"targetPrice": 10}).status_code == 404
+    assert client.patch(f"/api/lists/{lid}/stocks/999999", json={"profitPct": 5}).status_code == 404
+    assert client.patch(f"/api/lists/{lid}/stocks/999999", json={}).status_code == 404

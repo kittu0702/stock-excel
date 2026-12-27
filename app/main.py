@@ -205,9 +205,12 @@ def delete_category(list_id: str, name: str):
 def update_stock(list_id: str, stock_id: int, body: StockUpdate):
     list_id = need_list(list_id)
     fields = body.model_fields_set
-    s = db.list_stock(list_id, stock_id)
-    if s is None:
-        raise HTTPException(404, "Stock not found")
+    # Every database trip costs time, so the stock is only read first when its current values are needed.
+    s = None
+    if "category" in fields or ("profitPct" in fields and body.profitPct is not None and "targetPrice" not in fields):
+        s = db.list_stock(list_id, stock_id)
+        if s is None:
+            raise HTTPException(404, "Stock not found")
     if "category" in fields:
         s = db.set_category(list_id, stock_id, resolve_category(list_id, body.category))
     prices: dict[str, float | None] = {}
@@ -228,6 +231,10 @@ def update_stock(list_id: str, stock_id: int, body: StockUpdate):
             prices["sell_price"] = sell
     if prices:
         s = db.update_prices(list_id, stock_id, **prices)
+    elif s is None:
+        s = db.list_stock(list_id, stock_id)
+    if s is None:
+        raise HTTPException(404, "Stock not found")
     return s
 
 
