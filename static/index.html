@@ -6,20 +6,11 @@
 <title>Stock Excel</title>
 <style>
   :root {
-    --bg: #f7f0da; --card: #fffbec; --text: #231d0f; --muted: #6b6247; --line: rgba(120, 95, 20, .2);
+    --bg: #e9ebee; --card: #fbfbfa; --text: #22201a; --muted: #686866; --line: rgba(80, 70, 45, .16);
     --accent: #8f6200; --accent-ink: #1d1503; --green: #0f7b3f; --green-bg: #dcf5e6;
-    --red: #b42318; --red-bg: #fde8e7; --head: #efe3b8; --head-ink: #3b2e08; --hover: rgba(232, 185, 35, .14);
+    --red: #b42318; --red-bg: #fde8e7; --head: #f3e5b0; --head-ink: #3b2e08; --hover: rgba(232, 185, 35, .14);
     --gold: #e8b923; --glow: rgba(232, 185, 35, .5);
-    --glass: rgba(255, 255, 255, .55); --glass-edge: rgba(255, 255, 255, .8); --shadow: rgba(110, 85, 20, .18);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0b0904; --card: #19140a; --text: #f4efe2; --muted: #a79f88; --line: rgba(255, 255, 255, .13);
-      --accent: #f5d98b; --accent-ink: #1a1404; --green: #4ad187; --green-bg: #12301f;
-      --red: #ff8a80; --red-bg: #3a1714; --head: #251d0b; --head-ink: #f5d98b; --hover: rgba(245, 217, 139, .1);
-      --gold: #f5d98b; --glow: rgba(245, 217, 139, .5);
-      --glass: rgba(255, 255, 255, .055); --glass-edge: rgba(255, 255, 255, .14); --shadow: rgba(0, 0, 0, .45);
-    }
+    --glass: rgba(255, 255, 255, .55); --glass-edge: rgba(255, 255, 255, .8); --shadow: rgba(70, 64, 50, .22);
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
@@ -106,16 +97,9 @@
 
   /* ---- iOS "Liquid Glass" skin over a vivid backdrop, light-gold accent (colours/shape only) ---- */
   :root {
-    --wall1: rgba(255, 200, 80, .8); --wall2: rgba(255, 224, 140, .65); --wall3: rgba(255, 190, 60, .5); --wall4: rgba(255, 215, 120, .55);
+    --wall1: rgba(247, 192, 66, .6); --wall2: rgba(255, 214, 110, .42); --wall3: rgba(255, 255, 255, .8); --wall4: rgba(255, 255, 255, .7);
     --glass: rgba(255, 255, 255, .42); --glass2: rgba(255, 255, 255, .72); --fill: rgba(255, 255, 255, .55);
     --spec: rgba(255, 255, 255, .9); --spec-low: rgba(255, 255, 255, .35); --shadow: rgba(80, 60, 120, .28);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --wall1: rgba(245, 190, 90, .42); --wall2: rgba(214, 160, 50, .3); --wall3: rgba(255, 215, 120, .26); --wall4: rgba(190, 140, 40, .34);
-      --glass: rgba(255, 255, 255, .075); --glass2: rgba(255, 255, 255, .16); --fill: rgba(255, 255, 255, .1);
-      --spec: rgba(255, 255, 255, .5); --spec-low: rgba(255, 255, 255, .1); --shadow: rgba(0, 0, 0, .55);
-    }
   }
   body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
          letter-spacing: -.011em; background: var(--bg); position: relative; min-height: 100vh; }
@@ -172,6 +156,29 @@
   .tgt { background: color-mix(in srgb, var(--gold) 14%, transparent); border-color: color-mix(in srgb, var(--gold) 38%, var(--spec-low)); }
   .tag { border-radius: 999px; padding: 1px 8px; border-color: color-mix(in srgb, var(--gold) 35%, var(--spec-low)); }
   .banner { border: 1px solid color-mix(in srgb, var(--red) 40%, transparent); border-radius: 16px; backdrop-filter: blur(12px); }
+  /* ---- preview sheet table ---- */
+  .scroll { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--gold) 70%, transparent) transparent;
+    box-shadow: inset 0 1px 0 var(--spec), 0 14px 34px -18px var(--shadow); }
+  #preview { border-collapse: separate; border-spacing: 0; font-size: 14px; }
+  #preview th { padding: 13px 12px; font-size: 12.5px; font-weight: 650; letter-spacing: .01em; color: #3b2e08;
+    background: linear-gradient(180deg, #f9edc4, #eed89a); border-bottom: 1px solid rgba(176, 134, 22, .5); }
+  #preview td { padding: 11px 12px; border-bottom: 1px solid var(--line); background: var(--card); }
+  #preview th:first-child, #preview td:first-child { min-width: 0; width: 52px; text-align: center; }
+  #preview tbody tr:last-child td { border-bottom: 0; }
+  #preview tbody tr:not(.group):hover td { background: color-mix(in srgb, var(--gold) 16%, var(--card)); }
+  #preview td:nth-child(2) { font-weight: 600; min-width: 210px; white-space: normal; }
+  #preview td:nth-child(2), #preview th:nth-child(2) { box-shadow: 10px 0 14px -12px rgba(60, 45, 10, .3); }
+  #preview td:nth-child(3):not([colspan]) { font-weight: 650; }
+  #preview td.num { color: var(--text); }
+  #preview td.hit, #preview tbody tr:not(.group):hover td.hit { background: var(--green-bg); color: var(--green); }
+  #preview td.num.muted-cell { color: var(--muted); }
+  #preview tr.group td { text-align: left; width: auto; padding: 9px 12px; font-weight: 650; color: #5c4300; border-top: 0; border-bottom: 1px solid color-mix(in srgb, var(--gold) 45%, transparent);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--gold) 34%, #fff), color-mix(in srgb, var(--gold) 8%, #fff) 70%);
+    box-shadow: inset 4px 0 0 var(--gold); }
+  #preview tr.group .muted { color: #8a6a12; }
+  #preview .tgt { width: 104px; padding: 7px 10px; border-radius: 10px; }
+  #preview .tgt[data-f="pct"] { width: 82px; }
+  #preview td.pft { font-weight: 650; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 </head>
