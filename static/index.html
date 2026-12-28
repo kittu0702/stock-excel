@@ -81,6 +81,10 @@
   .cat-btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
   .cat-btn.active .count { color: inherit; opacity: .8; }
   .cat-btn.new { border-style: dashed; background: transparent; color: var(--accent); }
+  .cat-btn.danger { color: var(--red); }
+  .cat-btn.danger:hover:not(:disabled) { border-color: var(--red); }
+  .cat-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .cat-btn:disabled:hover { border-color: var(--line); }
   tr.group td { background: var(--hover); color: var(--text); font-weight: 600; padding: 6px 10px; border-top: 2px solid var(--line); }
   .cat-select { font: inherit; font-size: 13px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 6px;
     max-width: 190px; background: var(--card); color: var(--text); }
@@ -240,12 +244,13 @@ function renderCats() {
     + (count(OTHER) || pickedCat === OTHER ? btn(OTHER) : "")
     + `<button class="cat-btn new" id="newcat">+ New category</button>`;
   const real = pickedCat !== "All" && pickedCat !== OTHER;
+  // Rename sits beside "+ New category" for every category; it works on the one that is picked
+  $("cats").insertAdjacentHTML("beforeend", `<button class="cat-btn new" id="rencat" ${real ? "" : "disabled"} title="${real ? "Rename " + esc(pickedCat) : "Pick a category first, then press Rename"}">✎ Rename</button>`
+    + `<button class="cat-btn new danger" id="delcat" ${real ? "" : "disabled"} title="${real ? "Delete " + esc(pickedCat) : "Pick a category first, then press Delete"}">🗑 Delete</button>`);
   const n = count(pickedCat);
   $("catinfo").innerHTML = pickedCat === "All"
     ? `Showing all ${n} stocks. Pick a category to see only its stocks.`
-    : `Showing <b>${esc(pickedCat)}</b> · ${n} stock${n === 1 ? "" : "s"}. A stock you add above goes into ${esc(pickedCat)}.`
-      + (real ? ` <button class="link plain" data-rencat="${esc(pickedCat)}">Rename</button>`
-              + ` <button class="link" data-delcat="${esc(pickedCat)}">Delete this category</button>` : "");
+    : `Showing <b>${esc(pickedCat)}</b> · ${n} stock${n === 1 ? "" : "s"}. A stock you add above goes into ${esc(pickedCat)}.`;
   const label = pickedCat === "All" ? "" : ` (${pickedCat})`;
   $("dl-today").textContent = `Download today's Excel${label}`;
   $("dl-date").textContent = `Download Excel${label}`;
@@ -280,11 +285,9 @@ $("cats").addEventListener("click", async (e) => {
     catch (err) { showError(err); }
     return;
   }
-  if (b.dataset.catBtn !== undefined) { pickedCat = b.dataset.catBtn; renderCats(); renderStocks(); if (lastPayload) renderPreview(lastPayload); }
-});
-$("catinfo").addEventListener("click", async (e) => {
-  const old = e.target.dataset.rencat;
-  if (old) {
+  if (b.id === "rencat") {
+    const old = pickedCat;
+    if (b.disabled || old === "All" || old === OTHER) return;
     const name = prompt(`New name for the category “${old}” (its stocks stay in it):`, old);
     if (!name || !name.trim() || name.trim() === old) return;
     try {
@@ -294,11 +297,16 @@ $("catinfo").addEventListener("click", async (e) => {
     } catch (err) { showError(err); }
     return;
   }
-  const name = e.target.dataset.delcat; if (!name) return;
-  const n = allStocks.filter((s) => catOf(s) === name).length;
-  if (!confirm(`Delete the category “${name}”?${n ? ` Its ${n} stock${n === 1 ? "" : "s"} stay in your list, under Other.` : ""}`)) return;
-  try { showError(); await api(`${base()}/categories/${encodeURIComponent(name)}`, { method: "DELETE" }); pickedCat = "All"; await loadStocks(); await view(today); }
-  catch (err) { showError(err); }
+  if (b.id === "delcat") {
+    const name = pickedCat;
+    if (b.disabled || name === "All" || name === OTHER) return;
+    const n = allStocks.filter((s) => catOf(s) === name).length;
+    if (!confirm(`Delete the category “${name}”?${n ? ` Its ${n} stock${n === 1 ? "" : "s"} stay in your list, under Other.` : ""}`)) return;
+    try { showError(); await api(`${base()}/categories/${encodeURIComponent(name)}`, { method: "DELETE" }); pickedCat = "All"; await loadStocks(); await view(today); }
+    catch (err) { showError(err); }
+    return;
+  }
+  if (b.dataset.catBtn !== undefined) { pickedCat = b.dataset.catBtn; renderCats(); renderStocks(); if (lastPayload) renderPreview(lastPayload); }
 });
 
 $("stocks").addEventListener("change", async (e) => {
